@@ -46,6 +46,9 @@ fn navigation_gizmo_click_flips_an_aligned_axis_and_drag_captures_release_outsid
     let mut mouse = ButtonInput::default();
     let keys = ButtonInput::default();
     let center = rect(frame.rect).center();
+    let toolbar = frame.rect.min + Vec2::new(frame.rect.width() - INSET - 15.0, INSET + 15.0);
+    window.set_cursor_position(Some(toolbar));
+    assert!(!state.drive(&mut frame, &window, &mouse, &keys, true));
     window.set_cursor_position(Some(center));
     mouse.press(MouseButton::Left);
     assert!(state.drive(&mut frame, &window, &mouse, &keys, true));
@@ -143,7 +146,51 @@ fn gpu_navigation_gizmo_navigates_scene_and_model_without_selecting_geometry() {
     let before = app.world().resource::<Editor>().edits.clone();
     let selection = app.world().resource::<Editor>().selection;
     let history = app.world().resource::<Editor>().undo.len();
+    let toolbar = app.world().resource::<GizmoUi>().scene_toolbar;
+    let buttons = app.world().get::<Children>(toolbar).unwrap();
+    assert_eq!(buttons.len(), 4);
+    let solid = buttons[1];
+    assert!(matches!(
+        app.world().get::<Control>(solid).unwrap().action,
+        Action::SceneShading(shading::Mode::Solid)
+    ));
     let tip = app.world().resource::<GizmoUi>().tips[0];
+    let solid_position = point(&mut app, solid);
+    assert!(solid_position.y < point(&mut app, tip).y);
+    let root = app.world().resource::<crate::editor::Scene>().root.unwrap();
+    let mut surface = app.world_mut().query::<(Entity, &MeshMaterial3d<StandardMaterial>)>();
+    let (entity, original) = surface.iter(app.world()).find_map(|(entity, material)| {
+        let mut parent = entity;
+        while let Some(link) = app.world().get::<ChildOf>(parent) {
+            parent = link.parent();
+            if parent == root {
+                return Some((entity, material.0.clone()));
+            }
+        }
+        None
+    }).unwrap();
+    let material_handle = |app: &App| {
+        app.world().get::<MeshMaterial3d<StandardMaterial>>(entity).unwrap().0.clone()
+    };
+    click(&mut app, window, solid_position);
+    assert_eq!(
+        app.world().resource::<crate::editor::scene_shading::Shading>().mode,
+        shading::Mode::Solid
+    );
+    assert_ne!(material_handle(&app), original);
+    app.world_mut().write_message(Action::SceneShading(shading::Mode::Wire));
+    warm(&mut app, 2);
+    assert!(app.world().get::<Children>(entity).unwrap().into_iter().copied().any(|child| {
+        app.world().get::<MeshMaterial3d<crate::editor::wireframe::WireMaterial>>(child).is_some()
+    }));
+    app.world_mut().write_message(Action::SceneShading(shading::Mode::Material));
+    warm(&mut app, 2);
+    assert!(app.world().resource::<Assets<StandardMaterial>>()
+        .get(&material_handle(&app)).unwrap().unlit);
+    app.world_mut().write_message(Action::SceneShading(shading::Mode::Rendered));
+    warm(&mut app, 2);
+    assert_eq!(material_handle(&app), original);
+    assert_eq!(app.world().resource::<Editor>().edits, before);
     let position = point(&mut app, tip);
     click(&mut app, window, position);
     assert!(

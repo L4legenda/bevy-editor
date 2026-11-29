@@ -148,7 +148,8 @@ pub(in crate::editor) fn refresh_panel(
     }
     let rect = viewport_rect(&window, &editor.sidebar);
     let height = (rect.height() - drawer.visible_height).max(0.0);
-    let top = (navigation_gizmo::rect(rect).max.y - rect.min.y + 8.0).min((height - 48.0).max(8.0));
+    let axes = navigation_gizmo::rect(rect);
+    let top = (axes.max.y - rect.min.y + 8.0).min((height - 48.0).max(8.0));
     let height = (height - top - 8.0).max(0.0);
     let available = available && height >= 32.0;
     let open = available && panel.open;

@@ -664,6 +664,7 @@ struct Runtime {
     cameras: HashMap<Entity, CameraBaseline>,
     environment: Option<SceneLighting>,
     contact: bool,
+    studio_key: Option<Entity>,
     shadow_defaults: Option<(u32, u32)>,
 }
 
@@ -689,6 +690,9 @@ fn restore_maps(world: &mut World, original: (u32, u32)) {
 }
 
 fn clear_room(world: &mut World, runtime: &mut Runtime) {
+    if let Some(key) = runtime.studio_key.take() {
+        let _ = world.despawn(key);
+    }
     for (_, (entity, _)) in runtime.custom.drain() {
         let _ = world.despawn(entity);
     }
@@ -766,10 +770,16 @@ fn preview_point_shadows(
 /// Runs in Update after camera creation and before transform propagation.
 /// It never changes source meshes, thumbnail lights, mask views or saved DTOs.
 pub(super) fn sync(world: &mut World) {
+    use ui::model_viewer::shading::Mode;
     let Some(editor) = world.get_resource::<Editor>() else {
         return;
     };
     let room = editor.has_scene().then_some(editor.room);
+    let mode = world
+        .get_resource::<super::scene_shading::Shading>()
+        .map_or(Mode::Rendered, |shading| shading.mode);
+    let preview = mode.preview_lighting();
+    let scene_lights = preview.is_none();
     let lights = if room.is_some() {
         editor
             .edits
@@ -777,14 +787,14 @@ pub(super) fn sync(world: &mut World) {
             .iter()
             .map(|light| {
                 let mut light = light.clone();
-                light.enabled &= !editor.object_hidden(Selection::Light(light.id));
+                light.enabled &= scene_lights && !editor.object_hidden(Selection::Light(light.id));
                 light
             })
             .collect()
     } else {
         Vec::new()
     };
-    let environment = room.and(editor.edits.lighting.clone());
+    let environment = room.and(preview.or_else(|| editor.edits.lighting.clone()));
     let mut runtime = world.remove_resource::<Runtime>().unwrap_or_default();
     let shadow_defaults = *runtime.shadow_defaults.get_or_insert_with(|| {
         (
@@ -804,6 +814,28 @@ pub(super) fn sync(world: &mut World) {
     if room.is_none() {
         world.insert_resource(runtime);
         return;
+    }
+    if mode == Mode::Solid {
+        if runtime.studio_key.is_none() {
+            let (azimuth, elevation) = (35.0_f32.to_radians(), 55.0_f32.to_radians());
+            let direction = Vec3::new(
+                elevation.cos() * azimuth.sin(),
+                elevation.sin(),
+                elevation.cos() * azimuth.cos(),
+            );
+            let key = world.spawn((
+                DirectionalLight {
+                    illuminance: 2400.0,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::IDENTITY.looking_to(-direction, Vec3::Y),
+                RenderLayers::layer(0),
+            ));
+            runtime.studio_key = Some(key.id());
+        }
+    } else if let Some(key) = runtime.studio_key.take() {
+        let _ = world.despawn(key);
     }
 
     let environment_changed = runtime.environment != environment || changed_room;
@@ -867,7 +899,7 @@ pub(super) fn sync(world: &mut World) {
         for (entity, original) in &runtime.imported {
             original.apply(world, *entity, environment.as_ref());
         }
-        if let Some(environment) = &environment {
+        if let Some(environment) = environment.as_ref().filter(|_| scene_lights) {
             world.insert_resource(PointLightShadowMap {
                 size: environment.shadow_resolution as usize,
             });

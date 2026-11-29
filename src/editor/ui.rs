@@ -1141,6 +1141,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
         }
         Action::LocalSpace | Action::Snap => editor.has_scene() && editor.ready,
         Action::EnvironmentLibrary(action) => environment_library::available(editor, action),
+        Action::SceneShading(_) => super::scene_shading::available(editor),
         Action::Lighting(_) | Action::SceneAddMenu | Action::LightMenu => {
             editor.has_scene() && editor.ready
         }
@@ -1887,7 +1888,11 @@ pub(super) fn refresh(
     (focus, focus_visible): (Res<InputFocus>, Res<bevy::input_focus::InputFocusVisible>),
     (browser_ui, browser_context): (Res<drawer::BrowserUi>, Res<BrowserContext>),
     numeric: Res<NumericInput>,
-    (lighting, environments): (Res<LightingUi>, Res<environment_library::Library>),
+    (lighting, environments, scene_shading): (
+        Res<LightingUi>,
+        Res<environment_library::Library>,
+        Option<Res<super::scene_shading::Shading>>,
+    ),
     (mut outline, mut tabs, mut inspector_selection): (
         Local<OutlineState>,
         Local<scene_tabs::Tabs>,
@@ -2085,10 +2090,21 @@ pub(super) fn refresh(
         editor.selection.map_or(String::new(), |target| {
             format!("Камера · {} · 16:9", editor.label(target))
         })
-    } else if editor.view_orthographic {
-        "Ортографический вид · Свет сцены".to_owned()
     } else {
-        "Перспектива · Свет сцены".to_owned()
+        use model_viewer::shading::Mode;
+        let view = if editor.view_orthographic {
+            "Ортографический вид"
+        } else {
+            "Перспектива"
+        };
+        let mode = scene_shading.as_ref().map_or(Mode::Rendered, |shading| shading.mode);
+        let shading = match mode {
+            Mode::Wire => "Каркас",
+            Mode::Solid => "Студийный свет",
+            Mode::Material => "Материалы",
+            Mode::Rendered => "Свет сцены",
+        };
+        format!("{view} · {shading}")
     };
     set_label(interface.perspective, &perspective, TEXT);
     set_label(

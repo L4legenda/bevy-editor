@@ -38,6 +38,7 @@ mod play;
 mod render_worker;
 mod scene_hierarchy;
 mod scene_selection;
+mod scene_shading;
 pub(crate) mod selection_outline;
 pub(crate) mod starfield;
 #[cfg(test)]
@@ -149,6 +150,7 @@ enum Action {
     ToggleVisibility(Selection),
     SceneObject(ui::SceneObjectAction),
     Lighting(lighting::LightingAction),
+    SceneShading(ui::model_viewer::shading::Mode),
     EnvironmentLibrary(ui::environment_library::Command),
     HdriLibrary(ui::HdriAction),
     UseDownloadedHdri(usize),
@@ -1107,6 +1109,8 @@ impl Plugin for EditorPlugin {
         app.add_plugins(ui::ColorDropPlugin);
         app.add_plugins(image_brush_rail_fx::BrushRailFxPlugin);
         wireframe::register(app);
+        app.init_resource::<scene_shading::Shading>()
+            .add_systems(Update, scene_shading::sync.after(handle_actions));
         if !app.is_plugin_added::<crate::HdriPlugin>() {
             app.add_plugins(crate::HdriPlugin);
         }
@@ -1221,7 +1225,7 @@ impl Plugin for EditorPlugin {
                 viewport::manipulate,
                 sync_placements,
                 ui::update_camera_preview,
-                lighting::sync,
+                lighting::sync.after(scene_shading::sync),
                 scene_hierarchy::sync,
                 object_visibility::sync,
                 (
@@ -1827,6 +1831,7 @@ fn handle_actions(
             action,
             Action::Narrative(_)
                 | Action::MoveAsset(_, _)
+                | Action::SceneShading(_)
                 | Action::HdriLibrary(_)
                 | Action::DropAsset(_, _)
                 | Action::DropModelReference { .. }

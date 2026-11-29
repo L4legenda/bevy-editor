@@ -1,5 +1,13 @@
-//! Viewport shading is local to the model workspace.
+//! Shared viewport controls with independent scene and model modes.
 use super::*;
+
+const BUTTON_WIDTH: f32 = 30.0;
+const GAP: f32 = 2.0;
+const FRAME: f32 = 3.0;
+pub(in crate::editor) const TOOLBAR_HEIGHT: f32 = 29.0 + 2.0 * FRAME;
+pub(in crate::editor) const SCENE_TOOLBAR_WIDTH: f32 = 4.0 * BUTTON_WIDTH + 3.0 * GAP + 2.0 * FRAME;
+pub(super) const TOOLBAR_RESERVE: f32 =
+    5.0 * BUTTON_WIDTH + 4.0 * GAP + 2.0 * FRAME + super::navigation_gizmo::INSET + 8.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::editor) enum Mode {
@@ -8,6 +16,28 @@ pub(in crate::editor) enum Mode {
     #[default]
     Material,
     Rendered,
+}
+
+impl Mode {
+    pub(in crate::editor) fn preview_lighting(self) -> Option<crate::SceneLighting> {
+        match self {
+            Self::Rendered => None,
+            Self::Solid => Some(crate::SceneLighting {
+                ambient_brightness: 420.0,
+                exposure_ev100: 8.0,
+                scene_lights: false,
+                shadows: false,
+                ..default()
+            }),
+            Self::Material | Self::Wire => Some(crate::SceneLighting {
+                ambient_brightness: 0.0,
+                tonemapping: crate::ToneMap::Linear,
+                scene_lights: false,
+                shadows: false,
+                ..default()
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +56,10 @@ impl Shading {
         if mode == crate::editor::model_document::Mode::Paint {
             (Mode::Rendered, true)
         } else {
-            (self.mode, self.mode == Mode::Rendered && self.preview_lighting)
+            (
+                self.mode,
+                self.mode == Mode::Rendered && self.preview_lighting,
+            )
         }
     }
 
@@ -38,32 +71,50 @@ impl Shading {
 }
 
 #[derive(Component)]
-pub(super) struct ShadingButton(Mode);
+pub(super) struct ShadingButton(Mode, bool);
 
-pub(super) fn setup(commands: &mut Commands, toolbar: Entity) {
+#[derive(Component)]
+pub(super) struct ShadingToolbar;
+
+pub(super) fn setup(commands: &mut Commands, canvas: Entity) {
+    setup_toolbar(commands, canvas, false);
+}
+
+pub(in crate::editor) fn setup_toolbar(
+    commands: &mut Commands,
+    canvas: Entity,
+    scene: bool,
+) -> Entity {
     let group = surface(
         commands,
-        toolbar,
+        canvas,
         Node {
+            position_type: PositionType::Absolute,
+            top: px(super::navigation_gizmo::INSET),
+            right: px(super::navigation_gizmo::INSET),
             padding: UiRect::all(px(2)),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(6)),
             flex_shrink: 0.0,
-            ..row(2.0)
+            ..row(GAP)
         },
         PANEL,
     );
-    let xray = icons::button(
-        commands,
-        group,
-        icons::Glyph::Xray,
-        "Рентген · Alt+Z",
-        Action::ModelView(ModelViewAction::Edit(editing::EditAction::Xray)),
-        Look::Regular,
-    );
-    commands
-        .entity(xray)
-        .insert(editing::controls::EditButton(editing::EditAction::Xray));
+    commands.entity(group).insert(ZIndex(30));
+    if !scene {
+        commands.entity(group).insert(ShadingToolbar);
+        let xray = icons::button(
+            commands,
+            group,
+            icons::Glyph::Xray,
+            "Рентген · Alt+Z",
+            Action::ModelView(ModelViewAction::Edit(editing::EditAction::Xray)),
+            Look::Regular,
+        );
+        commands
+            .entity(xray)
+            .insert(editing::controls::EditButton(editing::EditAction::Xray));
+    }
 
     for (mode, glyph, label, hint) in [
         (
@@ -91,15 +142,31 @@ pub(super) fn setup(commands: &mut Commands, toolbar: Entity) {
             "Материалы модели, окружение и настроенные источники света текущей сцены.",
         ),
     ] {
-        let action = Action::ModelView(ModelViewAction::Shading(ShadingAction::Set(mode)));
+        let action = if scene {
+            Action::SceneShading(mode)
+        } else {
+            Action::ModelView(ModelViewAction::Shading(ShadingAction::Set(mode)))
+        };
         let entity = icons::button(commands, group, glyph, label, action, Look::Regular);
-        commands.entity(entity).insert(ShadingButton(mode));
-        control_hints::attach(commands, entity, hint);
+        commands.entity(entity).insert(ShadingButton(mode, scene));
+        control_hints::attach(
+            commands,
+            entity,
+            if scene && mode == Mode::Solid {
+                "Нейтральное покрытие без текстур для проверки формы."
+            } else {
+                hint
+            },
+        );
     }
+    group
 }
 
 pub(super) fn refresh(
+    editor: Res<Editor>,
     shading: Res<Shading>,
+    scene: Option<Res<crate::editor::scene_shading::Shading>>,
+    mut toolbar: Query<&mut Node, With<ShadingToolbar>>,
     mut buttons: Query<(
         &ShadingButton,
         &Hovered,
@@ -107,8 +174,22 @@ pub(super) fn refresh(
         &mut BorderColor,
     )>,
 ) {
+    if let Ok(mut node) = toolbar.single_mut() {
+        let display = if editor.viewing_image.is_none() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
     for (button, hovered, mut color, mut border) in &mut buttons {
-        let active = shading.mode == button.0;
+        let active = if button.1 {
+            scene.as_ref().is_some_and(|scene| scene.mode == button.0)
+        } else {
+            shading.mode == button.0
+        };
         color.0 = if active {
             ACTIVE
         } else if hovered.0 {

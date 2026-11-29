@@ -810,18 +810,7 @@ pub(super) fn synchronize(
     let lighting = match mode {
         Mode::Rendered if preview_lighting => saved.unwrap_or(&settings.lighting).clone(),
         Mode::Rendered => editor.environment().clone(),
-        Mode::Solid => crate::SceneLighting {
-            ambient_brightness: 420.0,
-            exposure_ev100: 8.0,
-            shadows: false,
-            ..default()
-        },
-        Mode::Material | Mode::Wire => crate::SceneLighting {
-            ambient_brightness: 0.0,
-            tonemapping: crate::ToneMap::Linear,
-            shadows: false,
-            ..default()
-        },
+        Mode::Solid | Mode::Material | Mode::Wire => mode.preview_lighting().unwrap(),
     };
     let backdrop = if preview_lighting && saved.is_none() {
         crate::hdri::EnvironmentBackdrop {

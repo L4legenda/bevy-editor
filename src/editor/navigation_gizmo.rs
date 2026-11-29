@@ -1,10 +1,11 @@
 //! Shared view-axis navigator for the scene and model workspaces.
+use super::model_viewer::shading;
 use super::*;
 
 const SIZE: f32 = 116.0;
 const ARM: f32 = 37.0;
 const RADIUS: f32 = 11.0;
-const INSET: f32 = 12.0;
+pub(in crate::editor) const INSET: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::editor) enum Workspace {
@@ -45,8 +46,10 @@ fn projected(rotation: Quat, index: usize) -> Vec3 {
     Vec3::new(local.x * ARM, -local.y * ARM, local.z)
 }
 
+const TOP: f32 = INSET + shading::TOOLBAR_HEIGHT + 6.0;
+
 pub(in crate::editor) fn rect(viewport: Rect) -> Rect {
-    let max = Vec2::new(viewport.max.x - INSET, viewport.min.y + INSET + SIZE);
+    let max = Vec2::new(viewport.max.x - INSET, viewport.min.y + TOP + SIZE);
     Rect::from_corners(max - Vec2::splat(SIZE), max)
 }
 
@@ -109,7 +112,14 @@ impl State {
         };
         let bounds = rect(frame.rect);
         let inside = bounds.contains(cursor);
-        self.blocked = inside || self.gesture.is_some();
+        let toolbar_corner = Vec2::new(frame.rect.max.x - INSET, frame.rect.min.y + INSET);
+        let over_toolbar = matches!(frame.workspace, Workspace::Scene(_))
+            && Rect::from_corners(
+                toolbar_corner - Vec2::X * shading::SCENE_TOOLBAR_WIDTH,
+                toolbar_corner + Vec2::Y * shading::TOOLBAR_HEIGHT,
+            )
+            .contains(cursor);
+        self.blocked = inside || over_toolbar || self.gesture.is_some();
         if inside {
             self.hover = hit(frame.view.rotation, cursor - bounds.center());
         }
@@ -157,6 +167,7 @@ impl State {
 #[derive(Resource)]
 struct GizmoUi {
     root: Entity,
+    scene_toolbar: Entity,
     tips: [Entity; 6],
     arms: [Entity; 3],
 }
@@ -172,6 +183,11 @@ impl Plugin for NavigationGizmoPlugin {
 }
 
 fn setup(mut commands: Commands, interface: Res<Interface>) {
+    let scene_toolbar = shading::setup_toolbar(&mut commands, interface.viewport, true);
+    commands
+        .entity(scene_toolbar)
+        .entry::<Node>()
+        .and_modify(|mut node| node.display = Display::None);
     let root = node(
         &mut commands,
         interface.viewport,
@@ -179,7 +195,7 @@ fn setup(mut commands: Commands, interface: Res<Interface>) {
             display: Display::None,
             position_type: PositionType::Absolute,
             right: px(INSET),
-            top: px(INSET),
+            top: px(TOP),
             width: px(SIZE),
             height: px(SIZE),
             border_radius: BorderRadius::MAX,
@@ -241,7 +257,12 @@ fn setup(mut commands: Commands, interface: Res<Interface>) {
         }
         tip
     });
-    commands.insert_resource(GizmoUi { root, tips, arms });
+    commands.insert_resource(GizmoUi {
+        root,
+        scene_toolbar,
+        tips,
+        arms,
+    });
 }
 
 fn refresh(
@@ -276,10 +297,17 @@ fn refresh(
                 .ok()
                 .and_then(|canvas| bounds.get(canvas).ok())
                 .is_some_and(|(node, _)| node.size().min_element() > 0.));
+    if let Ok(mut toolbar) = nodes.get_mut(ui.scene_toolbar) {
+        toolbar.display = if shown && crate::editor::scene_shading::available(&editor) {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
     if let Ok(mut node) = nodes.get_mut(ui.root) {
         node.display = if shown { Display::Flex } else { Display::None };
         node.right = px(INSET);
-        node.top = px(INSET);
+        node.top = px(TOP);
         if editor.viewing_model.is_some()
             && let Ok(canvas) = model_canvas.single()
             && let (Ok((parent, p)), Ok((child, c))) =
@@ -290,7 +318,7 @@ fn refresh(
             node.right = px(INSET + (parent_right - child_right) * parent.inverse_scale_factor());
             let parent_top = p.affine().translation.y - parent.size().y * 0.5;
             let child_top = c.affine().translation.y - child.size().y * 0.5;
-            node.top = px(INSET + (child_top - parent_top) * parent.inverse_scale_factor());
+            node.top = px(TOP + (child_top - parent_top) * parent.inverse_scale_factor());
         }
     }
     if !shown {

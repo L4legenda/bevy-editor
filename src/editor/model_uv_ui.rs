@@ -692,8 +692,13 @@ pub(super) fn refresh(
         toolbar.right = if showing {
             percent(uv.split * 49. + 1.)
         } else {
-            px(140)
+            px(super::super::shading::TOOLBAR_RESERVE)
         };
+        toolbar.padding.right = px(if showing {
+            super::super::shading::TOOLBAR_RESERVE
+        } else {
+            0.0
+        });
     }
     if !showing {
         return;

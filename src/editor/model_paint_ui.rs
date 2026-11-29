@@ -2881,7 +2881,7 @@ pub(in crate::editor::ui::model_viewer) fn refresh(
         let right = if showing {
             px(180)
         } else if !doc.is_some_and(|d| d.mode == Mode::Uv) {
-            px(140)
+            px(super::super::shading::TOOLBAR_RESERVE)
         } else {
             node.right
         };

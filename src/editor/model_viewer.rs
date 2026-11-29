@@ -325,7 +325,7 @@ fn setup(
         Node {
             position_type: PositionType::Absolute,
             left: px(10),
-            right: px(140),
+            right: px(shading::TOOLBAR_RESERVE),
             top: px(10),
             min_height: px(34),
             flex_wrap: FlexWrap::Wrap,
@@ -378,6 +378,7 @@ fn setup(
     commands
         .entity(handle_overlay)
         .insert(crate::editor::viewport::transform_handles::ModelOverlay);
+    shading::setup(&mut commands, canvas);
     let status = text(&mut commands, panel, &interface.font, "", 14.0, TEXT);
     commands
         .entity(status)

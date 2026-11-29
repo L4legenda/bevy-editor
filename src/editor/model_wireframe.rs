@@ -4,7 +4,7 @@ use crate::editor::wireframe::WireMaterial;
 use bevy::{
     asset::{AssetId, RenderAssetUsages},
     light::{NotShadowCaster, NotShadowReceiver},
-    mesh::{VertexAttributeValues, morph::MeshMorphWeights, skinning::SkinnedMesh},
+    mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh},
 };
 
 #[derive(Resource)]
@@ -68,65 +68,6 @@ fn polygon_mesh(object: &RenderedObject) -> Mesh {
                 .collect::<Vec<_>>(),
         )
         .with_inserted_indices(Indices::U32(indices))
-}
-
-fn source_mesh(source: &Mesh) -> Option<Mesh> {
-    let Some(VertexAttributeValues::Float32x3(positions)) =
-        source.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok()?
-    else {
-        return None;
-    };
-    let indices: Vec<u32> = source.try_indices_option().ok()?.map_or_else(
-        || (0..positions.len() as u32).collect(),
-        |indices| indices.iter().map(|index| index as u32).collect(),
-    );
-    let mut edges = Vec::<[u32; 2]>::new();
-    let mut edge = |a: u32, b: u32| {
-        if a != b && (a as usize) < positions.len() && (b as usize) < positions.len() {
-            edges.push([a.min(b), a.max(b)]);
-        }
-    };
-    match source.primitive_topology() {
-        PrimitiveTopology::TriangleList => {
-            for face in indices.chunks_exact(3) {
-                edge(face[0], face[1]);
-                edge(face[1], face[2]);
-                edge(face[2], face[0]);
-            }
-        }
-        PrimitiveTopology::TriangleStrip => {
-            for face in indices.windows(3) {
-                if face[0] != face[1] && face[1] != face[2] && face[2] != face[0] {
-                    edge(face[0], face[1]);
-                    edge(face[1], face[2]);
-                    edge(face[2], face[0]);
-                }
-            }
-        }
-        PrimitiveTopology::LineList => {
-            for pair in indices.chunks_exact(2) {
-                edge(pair[0], pair[1]);
-            }
-        }
-        PrimitiveTopology::LineStrip => {
-            for pair in indices.windows(2) {
-                edge(pair[0], pair[1]);
-            }
-        }
-        _ => return None,
-    }
-    edges.sort_unstable();
-    edges.dedup();
-    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
-    // Keep the original vertex order, joints and morph target indices.
-    for (attribute, values) in source.try_attributes().ok()? {
-        mesh.insert_attribute(attribute.clone(), values.clone());
-    }
-    mesh.insert_indices(Indices::U32(edges.into_iter().flatten().collect()));
-    if let Some(targets) = source.morph_targets() {
-        mesh.set_morph_targets(targets.clone());
-    }
-    Some(mesh)
 }
 
 pub(in crate::editor) fn sync(
@@ -227,7 +168,7 @@ pub(in crate::editor) fn sync(
             {
                 continue;
             }
-            let Some(mesh) = meshes.get(&handle.0).and_then(source_mesh) else {
+            let Some(mesh) = meshes.get(&handle.0).and_then(crate::editor::wireframe::edge_mesh) else {
                 continue;
             };
             if let Some(owner) = owner {

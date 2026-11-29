@@ -24,6 +24,38 @@ fn action(app: &mut App, action: LightingAction) {
     app.update();
 }
 
+#[test]
+fn scene_environment_and_lights_only_apply_in_rendered_mode() {
+    use crate::editor::{scene_shading::Shading, ui::model_viewer::shading::Mode};
+
+    let mut app = app();
+    let world = app.world_mut();
+    world.init_resource::<Shading>();
+    let root = world.spawn_empty().id();
+    world.resource_mut::<Scene>().root = Some(root);
+    let point = world.spawn((ChildOf(root), PointLight { intensity: 240.0, ..default() })).id();
+    let camera = world.spawn((EditorCamera, Camera3d::default())).id();
+    app.update();
+    assert!(app.world().get::<crate::hdri::CameraEnvironment>(camera).is_some());
+
+    for (mode, ambient) in [(Mode::Wire, 0.0), (Mode::Solid, 420.0), (Mode::Material, 0.0)] {
+        app.world_mut().resource_mut::<Shading>().mode = mode;
+        app.update();
+        let world = app.world();
+        assert!(world.get::<crate::hdri::CameraEnvironment>(camera).is_none());
+        assert_eq!(world.get::<PointLight>(point).unwrap().intensity, 0.0);
+        assert_eq!(world.get::<AmbientLight>(camera).unwrap().brightness, ambient);
+        assert_eq!(world.resource::<Runtime>().studio_key.is_some(), mode == Mode::Solid);
+    }
+
+    app.world_mut().resource_mut::<Shading>().mode = Mode::Rendered;
+    app.update();
+    let world = app.world();
+    assert!(world.get::<crate::hdri::CameraEnvironment>(camera).is_some());
+    assert_eq!(world.get::<PointLight>(point).unwrap().intensity, 240.0);
+    assert!(!world.resource::<Editor>().dirty());
+}
+
 fn history(app: &mut App, action: Action) {
     app.world_mut().write_message(action);
     app.update();
