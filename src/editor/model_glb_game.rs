@@ -85,14 +85,35 @@ impl Table {
 
 type Visit<'a> = dyn FnMut(Table, &mut Value) -> Result<(), String> + 'a;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct BufferSpan {
+    pub editable_offset: usize,
+    pub game_offset: usize,
+    pub len: usize,
+}
+
+impl BufferSpan {
+    pub fn whole(bin: &[u8]) -> Vec<Self> {
+        vec![Self { editable_offset: 0, game_offset: 0, len: bin.len() }]
+    }
+}
+
+#[cfg(test)]
 pub(super) fn compact(root: &mut Value, bin: &[u8]) -> Result<Vec<u8>, String> {
+    compact_with_spans(root, bin).map(|(bin, _)| bin)
+}
+
+pub(super) fn compact_with_spans(
+    root: &mut Value,
+    bin: &[u8],
+) -> Result<(Vec<u8>, Vec<BufferSpan>), String> {
     if !root.is_object() {
         return Err("Некорректное описание GLB".into());
     }
     strip_editor_extras(root);
     // Opaque extensions can refer to table indices, JSON pointers or raw buffer offsets.
     if !can_remap(root) {
-        return Ok(bin.to_vec());
+        return Ok((bin.to_vec(), BufferSpan::whole(bin)));
     }
 
     let mut live: [BTreeSet<usize>; Table::ORDER.len()] = std::array::from_fn(|_| BTreeSet::new());
@@ -337,7 +358,7 @@ fn can_remap(value: &Value) -> bool {
     }
 }
 
-fn compact_bin(root: &mut Value, bin: &[u8]) -> Result<Vec<u8>, String> {
+fn compact_bin(root: &mut Value, bin: &[u8]) -> Result<(Vec<u8>, Vec<BufferSpan>), String> {
     let mut ranges = Vec::new();
     let limit = root["buffers"][0]
         .get("byteLength")
@@ -372,6 +393,7 @@ fn compact_bin(root: &mut Value, bin: &[u8]) -> Result<Vec<u8>, String> {
     // Overlapping views share bytes. Keep the original offset modulo four for accessor alignment.
     ranges.sort_unstable();
     let mut output = Vec::new();
+    let mut spans = Vec::<BufferSpan>::new();
     let mut old_start = 0;
     let mut old_end = 0;
     let mut new_start = 0;
@@ -383,6 +405,13 @@ fn compact_bin(root: &mut Value, bin: &[u8]) -> Result<Vec<u8>, String> {
             old_end = start;
         }
         if end > old_end {
+            if let Some(span) = spans.last_mut().filter(|span| {
+                span.editable_offset + span.len == old_end && span.game_offset + span.len == output.len()
+            }) {
+                span.len += end - old_end;
+            } else {
+                spans.push(BufferSpan { editable_offset: old_end, game_offset: output.len(), len: end - old_end });
+            }
             output.extend_from_slice(&bin[old_end..end]);
             old_end = end;
         }
@@ -391,15 +420,15 @@ fn compact_bin(root: &mut Value, bin: &[u8]) -> Result<Vec<u8>, String> {
     if output.is_empty() {
         if count > 1 {
             // Keep the original buffer indices for assets with external buffers.
-            return Ok(bin.to_vec());
+            return Ok((bin.to_vec(), BufferSpan::whole(bin)));
         }
         root.as_object_mut().unwrap().remove("buffers");
-        return Ok(output);
+        return Ok((output, spans));
     }
     if count != 0 {
         root["buffers"][0]["byteLength"] = Value::from(output.len());
     }
-    Ok(output)
+    Ok((output, spans))
 }
 
 #[cfg(test)]

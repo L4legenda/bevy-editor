@@ -302,8 +302,6 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::Menu)) =>
             "Выберите режим: объект, редактирование сетки, UV-развёртка или рисование. Tab возвращает к объекту.".into(),
         Action::ModelView(ModelViewAction::Paint(action)) => action.hint().into(),
-        Action::ModelView(ModelViewAction::ExportGame) =>
-            "Сохранить игровой GLB с готовыми материалами и анимациями.".into(),
         Action::ModelView(ModelViewAction::Uv(action)) => {
             use super::model_viewer::editing::uv::UvAction;
             match action {
@@ -321,14 +319,31 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
                 UvAction::Checker => "Шахматная текстура помогает заметить растяжение. Это только просмотр: материалы модели сохраняются.",
                 UvAction::Seams => "Показать границы UV-островов на 3D-модели.",
                 UvAction::Fit => "Вписать атлас 0–1 в окно UV-карты. Колесо приближает под курсором.",
-                UvAction::SelectAll => "Выделить все UV-острова активного объекта.",
-                UvAction::Deselect => "Снять выделение островов.",
+                UvAction::SelectAll => "A · Выделить все острова или все рёбра активного объекта.",
+                UvAction::Deselect => "Alt+A · Снять выделение островов и рёбер.",
                 UvAction::Rotate => "Повернуть выбранные UV-острова на 90° вокруг центра выделения.",
                 UvAction::ScaleUp | UvAction::ScaleDown => "Изменить размер выделенных UV-островов. Геометрия модели не меняется.",
                 UvAction::Resolution => "Разрешение следующего атласа: 1024, 2048 или 4096. Отступ задаётся в пикселях.",
                 UvAction::Padding => "Расстояние между островами для следующей авторазвёртки: 4, 8 или 16 пикселей.",
                 UvAction::Quality(_) => "Выберите баланс между растяжением поверхности и количеством швов для следующей развёртки.",
                 UvAction::DetectUdim => super::model_viewer::editing::uv::UDIM_IMPORT_HINT,
+                UvAction::RotateBack => "Повернуть выбранные UV-острова на 90° по часовой стрелке. R — свободный поворот.",
+                UvAction::FlipU => "Отразить выбранные UV-острова по горизонтали вокруг центра выделения.",
+                UvAction::FlipV => "Отразить выбранные UV-острова по вертикали вокруг центра выделения.",
+                UvAction::FitTile => "Равномерно масштабировать выделение, чтобы оно заняло свой UV-тайл.",
+                UvAction::Snap => "Привязка: сетка 1/64, поворот с шагом 15°, масштаб с шагом 5%. Ctrl временно переключает.",
+                UvAction::SelectMode(mode) => {
+                    use super::model_viewer::editing::uv::SelectMode;
+                    match mode {
+                        SelectMode::Islands => "1 · Выбирать и перемещать UV-острова.",
+                        SelectMode::Edges => "2 · Выбирать рёбра на UV-карте или модели и резать по ним швы.",
+                    }
+                }
+                UvAction::ZoomIn => "Приблизить UV-карту. Колесо мыши приближает под курсором.",
+                UvAction::ZoomOut => "Отдалить UV-карту.",
+                UvAction::SelectLoop => "L · Продолжить выделенные рёбра до петли.",
+                UvAction::MarkSeam => "C · Отметить выделенные рёбра как UV-шов. Замкнутый разрез сразу отделяет остров.",
+                UvAction::ClearSeam => "Shift+C · Снять отметку шва с выделенных рёбер.",
             }.into()
         },
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::Xray)) =>

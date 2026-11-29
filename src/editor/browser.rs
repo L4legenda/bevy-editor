@@ -201,6 +201,12 @@ impl Browser {
                     browser.folders[folder].children.push(id);
                     discover.push(allow_discovery);
                 } else if kind.is_file() {
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pcraft"))
+                    {
+                        continue;
+                    }
                     let Some(asset) = path
                         .to_str()
                         .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
@@ -933,7 +939,9 @@ mod tests {
         let files = Fixture::new();
         for path in [
             "textures/Brick_Wall.Albedo.PNG",
+            "textures/Brick_Wall.Albedo.pcraft",
             "textures/Фото 01.JPG",
+            "textures/Фото 01.PCRAFT",
             "notes/material_settings.json",
             "LICENSE",
             "props/blue_block.glb",
@@ -977,6 +985,8 @@ mod tests {
             browser.entries(&project.catalog).as_slice(),
             [Entry::Image(_)]
         ));
+        browser.set_search("pcraft".into());
+        assert!(browser.entries(&project.catalog).is_empty());
         browser.set_search("material_settings.json".into());
         assert!(matches!(
             browser.entries(&project.catalog).as_slice(),

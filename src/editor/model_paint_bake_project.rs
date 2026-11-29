@@ -1,7 +1,7 @@
 //! Projects high-poly source geometry onto the low-poly UV raster.
 use super::super::{IdSource, ProjectionFormat, material_id_color};
 use super::{Progress, ProjectionSettings, triangle_id_color};
-use crate::editor::model_document::{Object, glb::{read_id_colors, read_source_parts}};
+use crate::editor::model_document::{Object, glb::{Glb, read_id_colors, read_source_parts}};
 use crate::editor::model_mesh::Face;
 use crate::editor::ui::model_viewer::editing::input::{Bvh, PickTriangle};
 use bevy::{gltf::gltf, prelude::*};
@@ -571,7 +571,9 @@ fn glb_triangles(
     usage: impl Fn(&str) -> SourceUse,
     progress: &Progress,
 ) -> Result<Vec<SourceTriangle>, String> {
-    let source = gltf::Gltf::open(path).map_err(|error| error.to_string())?;
+    let source = Glb::load(path)?;
+    let editable = source.editable_data()?;
+    let source = gltf::Gltf::from_slice(&editable).map_err(|error| error.to_string())?;
     let blob = source
         .blob
         .as_deref()

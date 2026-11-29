@@ -95,13 +95,13 @@ fn browser_discovers_unlisted_scene_files_and_treats_every_glb_as_a_model() {
     let mut browser = browser::Browser::new(&mut project);
     assert_eq!(project.scenes.len(), 2);
     assert!(project.scenes.iter().all(SceneDefinition::is_native));
-    assert_eq!(project.catalog.len(), 2);
-    assert!(
-        project
-            .catalog
-            .iter()
-            .any(|item| item.asset == "characters/superhero_male.glb")
-    );
+    assert_eq!(project.catalog.len(), 3);
+    for asset in [
+        "characters/superhero_male.glb",
+        "characters/superhero_female.glb",
+    ] {
+        assert!(project.catalog.iter().any(|item| item.asset == asset));
+    }
     assert_eq!(
         browser
             .files

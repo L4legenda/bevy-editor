@@ -158,7 +158,20 @@ pub(super) enum Template {
     Starter,
 }
 
-const STARTER_CHARACTER: &str = "characters/superhero_male.glb";
+const STARTER_CHARACTERS: [(&str, &str, &[u8], f32); 2] = [
+    (
+        "characters/superhero_male.glb",
+        "Мужской манекен Quaternius",
+        include_bytes!("../../assets/project_templates/characters/superhero_male.glb"),
+        -1.75,
+    ),
+    (
+        "characters/superhero_female.glb",
+        "Женский манекен Quaternius",
+        include_bytes!("../../assets/project_templates/characters/superhero_female.glb"),
+        1.75,
+    ),
+];
 
 pub(super) fn folder_name(title: &str) -> String {
     let name: String = title
@@ -277,22 +290,9 @@ pub(super) fn create_project(
         edits.lighting = Some(crate::SceneLighting::editor_default());
         if template == Template::Starter {
             write(
-                &format!("assets/{STARTER_CHARACTER}"),
-                include_bytes!("../../assets/project_templates/characters/superhero_male.glb"),
-            )?;
-            write(
                 "assets/characters/LICENSE.txt",
                 include_bytes!("../../assets/project_templates/characters/LICENSE.txt"),
             )?;
-            let label = "Манекен Quaternius";
-            project.catalog.push(CatalogItem {
-                uid: None,
-                label: label.into(),
-                asset: STARTER_CHARACTER.into(),
-                category: "Персонажи".into(),
-                solid: false,
-                preview_direction: [0.4, 0.2, 1.0],
-            });
             edits.models.push(crate::PlacedModel {
                 selector: None,
                 uid: None,
@@ -301,15 +301,27 @@ pub(super) fn create_project(
                 pose: Transform::from_xyz(0.0, 0.5, 0.0).into(),
                 bounds: None,
             });
-            edits.models.push(crate::PlacedModel {
-                selector: None,
-                uid: None,
-                id: 2,
-                asset: STARTER_CHARACTER.into(),
-                pose: Transform::from_xyz(-1.75, 0.0, 0.0).into(),
-                bounds: None,
-            });
-            edits.model_names.insert(2, label.into());
+            for (index, (asset, label, bytes, x)) in STARTER_CHARACTERS.into_iter().enumerate() {
+                write(&format!("assets/{asset}"), bytes)?;
+                project.catalog.push(CatalogItem {
+                    uid: None,
+                    label: label.into(),
+                    asset: asset.into(),
+                    category: "Персонажи".into(),
+                    solid: false,
+                    preview_direction: [0.4, 0.2, 1.0],
+                });
+                let id = index as u32 + 2;
+                edits.models.push(crate::PlacedModel {
+                    selector: None,
+                    uid: None,
+                    id,
+                    asset: asset.into(),
+                    pose: Transform::from_xyz(x, 0.0, 0.0).into(),
+                    bounds: None,
+                });
+                edits.model_names.insert(id, label.into());
+            }
         }
         write(
             "assets/scenes/main.scene",

@@ -134,7 +134,8 @@ pub(super) fn start(
         }
         _ => return,
     }
-    if matches!(action, UvAction::Preview | UvAction::Unwrap) {
+    // Packing keeps marked cuts apart too, so pieces split in the editor become charts.
+    if matches!(action, UvAction::Preview | UvAction::Unwrap | UvAction::Pack) {
         input.cut_manual_seams(&object.geometry.uv_seams);
     }
     let progress = Arc::new(backend::Progress::default());

@@ -469,6 +469,7 @@ impl Document {
         source
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_game_export(
         &self,
     ) -> Result<impl FnOnce(&std::path::Path) -> Result<Vec<u8>, String> + Send + 'static + use<>, String> {

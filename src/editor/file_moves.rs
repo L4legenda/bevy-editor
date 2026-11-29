@@ -404,19 +404,30 @@ fn prepare_to(
     }
     let redirects = Redirects::read(&editor.root)?;
     let mut companions = Vec::new();
-    if matches!(entry, Entry::Image(_)) {
-        let native = from.with_extension("pcraft");
+    let companion_extension = if matches!(entry, Entry::Image(_)) {
+        Some("pcraft")
+    } else if from.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) && source.is_file() {
+        Some("editdata")
+    } else {
+        None
+    };
+    if let Some(extension) = companion_extension {
+        let native = from.with_extension(extension);
         match fs::symlink_metadata(editor.root.join(&native)) {
             Ok(metadata) => {
                 checked_path(&editor.root, &native)?;
                 if !metadata.is_file() {
-                    return Err(invalid("Сопутствующий .pcraft должен быть обычным файлом"));
+                    return Err(invalid(format!("Сопутствующий .{extension} должен быть обычным файлом")));
                 }
-                let target = to.with_extension("pcraft");
+                let target = to.with_extension(extension);
                 move_destination_available(&editor.root.join(&native), &editor.root.join(&target))?;
                 companions.push((native, target));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if extension == "editdata" {
+                    destination_available(&editor.root.join(to.with_extension(extension)))?;
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -630,6 +641,8 @@ pub(super) fn recover_companions(root: &Path, from: &Path, to: &Path) -> io::Res
     let mut pairs = vec![(meta_path(from), meta_path(to))];
     if super::browser::is_image(from) {
         pairs.push((from.with_extension("pcraft"), to.with_extension("pcraft")));
+    } else if from.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) {
+        pairs.push((from.with_extension("editdata"), to.with_extension("editdata")));
     }
     for (old, new) in pairs {
         if old == new || !root.join(&old).is_file() {
@@ -1250,6 +1263,7 @@ mod tests {
         let files = Fixture::new();
         files.glb("models/chair.glb", None);
         files.file("models/chair.glb.meta", b"import settings");
+        files.file("models/chair.editdata", b"editor settings");
         let (mut editor, mut browser) = files.editor();
         let index = model(&editor, "models/chair.glb");
         editor.model_tabs.push(index);
@@ -1290,6 +1304,11 @@ mod tests {
             fs::read(files.0.join("models/Кресло.glb.meta")).unwrap(),
             b"import settings"
         );
+        assert_eq!(
+            fs::read(files.0.join("models/Кресло.editdata")).unwrap(),
+            b"editor settings"
+        );
+        assert!(!files.0.join("models/chair.editdata").exists());
         assert!(!files.0.join("models/chair.glb").exists());
         assert_eq!(
             Redirects::read(&files.0)

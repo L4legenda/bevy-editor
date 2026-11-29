@@ -9,7 +9,7 @@ use crate::editor::{
 use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool, Task, block_on, poll_once};
 use std::{
     fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -78,11 +78,11 @@ impl Snapshot {
             .to_owned();
         let redirects =
             crate::asset_paths::Redirects::read(&root).map_err(|error| error.to_string())?;
-        for path in [&relative, &file_moves::meta_path(&relative)] {
+        for path in [&relative, &file_moves::meta_path(&relative), &relative.with_extension("editdata")] {
             if redirects.resolve(path).map_err(|error| error.to_string())? != *path {
                 return Err("Это имя уже используется в проекте".into());
             }
-            match std::fs::symlink_metadata(root.join(path)) {
+            match fs::symlink_metadata(root.join(path)) {
                 Ok(_) => return Err("Файл с таким именем уже существует".into()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.to_string()),
@@ -91,10 +91,8 @@ impl Snapshot {
         // The copy stays in the original directory, so the original path gives
         // the metadata encoder the same relative base as a regular save.
         editing::write_model_metadata(&mut self.source, &self.custom, &self.settings)?;
-        let bytes =
-            self.source
-                .encode_with_cage(&self.objects, &self.original, Some(&self.cage))?;
-        publish(&absolute, &bytes).map_err(|error| error.to_string())?;
+        let (game, edit_data) = self.source.save_files(&self.objects, &self.original, Some(&self.cage))?;
+        Glb::publish_new(&absolute, &game, &edit_data).map_err(|error| error.to_string())?;
         Ok(relative)
     }
 }
@@ -111,24 +109,6 @@ pub(super) fn prepare_copy(doc: &Document, root: &Path, name: &str) -> Result<im
     Ok(move || snapshot.write(&root, &path).map(|relative| root.join(relative)))
 }
 
-pub(super) fn publish(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staged = destination.with_file_name(format!(
-        ".bevy-editor-model-{}.tmp",
-        bevy::asset::uuid::Uuid::new_v4()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged)?;
-    let written = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = written.and_then(|_| file_moves::move_no_replace(&staged, destination));
-    if result.is_err() {
-        let _ = fs::remove_file(staged);
-    }
-    result
-}
-
 fn choose_path(source: &Path) -> io::Result<Option<PathBuf>> {
     let folder = source
         .parent()
@@ -140,7 +120,7 @@ fn choose_path(source: &Path) -> io::Result<Option<PathBuf>> {
     choose_glb_path(folder, &format!("{stem} — копия.glb"), "Сохранить копию в папке модели")
 }
 
-pub(super) fn choose_glb_path(folder: &Path, filename: &str, title: &str) -> io::Result<Option<PathBuf>> {
+fn choose_glb_path(folder: &Path, filename: &str, title: &str) -> io::Result<Option<PathBuf>> {
     #[cfg(windows)]
     let output = {
         use std::os::windows::process::CommandExt;

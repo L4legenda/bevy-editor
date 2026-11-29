@@ -21,7 +21,186 @@ pub(super) fn point(uv: &UvState, canvas: Rect, cursor: Vec2) -> Vec2 {
     uv.center + Vec2::new(delta.x, -delta.y)
 }
 
+/// UV units covered by one screen pixel of the UV canvas.
+fn pixel(uv: &UvState, canvas: Rect) -> f32 {
+    1.18_f32.max(1.18 / (canvas.width() / canvas.height()).max(0.01)) / uv.zoom / canvas.height()
+}
+
+const EDGE_PICK_PIXELS: f32 = 7.;
+
+fn pick(uv: &UvState, geometry: &document::MeshData, at: Vec2, pixel: f32) -> Option<Hover> {
+    match uv.select_mode {
+        SelectMode::Islands => uv.atlas.hit(geometry, at).map(Hover::Island),
+        SelectMode::Edges => uv
+            .atlas
+            .edge_at(geometry, at, EDGE_PICK_PIXELS * pixel)
+            .map(Hover::Edge),
+    }
+}
+
+fn start_gesture(
+    uv: &mut UvState,
+    doc: &Document,
+    index: usize,
+    at: Vec2,
+    gesture: Gesture,
+    modal: bool,
+) -> bool {
+    if uv.comparing
+        || uv.job.is_some()
+        || uv.proposal.is_some()
+        || doc.paint_busy
+        || doc.paint_pending
+        || uv.selected.is_empty()
+    {
+        return false;
+    }
+    let Some(object) = doc.active() else {
+        return false;
+    };
+    let Some(bounds) = uv.atlas.bounds(&object.geometry, &uv.selected) else {
+        return false;
+    };
+    uv.drag = Some(Drag {
+        model: index,
+        source: doc.source.path.clone(),
+        start: at,
+        snapshot: doc.snapshot(),
+        atlas: uv.atlas.clone(),
+        selected: uv.selected.clone(),
+        changed: false,
+        tile_delta: None,
+        gesture,
+        pivot: bounds.center(),
+        modal,
+        value: if gesture == Gesture::Scale { 1. } else { 0. },
+        current: at,
+    });
+    uv.view_revision += 1;
+    true
+}
+
+/// Re-applies the gesture to the snapshot geometry so repeated frames never accumulate error.
+fn apply_gesture(uv: &mut UvState, doc: &mut Document, drag: &mut Drag, at: Vec2, snap: bool) {
+    drag.current = at;
+    let (translation, angle, scale) = match drag.gesture {
+        Gesture::Move => {
+            let mut delta = at - drag.start;
+            if snap {
+                delta = (delta * 64.).round() / 64.;
+            }
+            if !drag.changed && delta.length() <= 0.003 / uv.zoom && !snap {
+                return;
+            }
+            (delta, 0., 1.)
+        }
+        Gesture::Rotate => {
+            let from = drag.start - drag.pivot;
+            let to = at - drag.pivot;
+            if from.length() < 1e-6 || to.length() < 1e-6 {
+                return;
+            }
+            let mut angle = from.angle_to(to);
+            if snap {
+                let step = 15f32.to_radians();
+                angle = (angle / step).round() * step;
+            }
+            drag.value = angle.to_degrees();
+            (Vec2::ZERO, angle, 1.)
+        }
+        Gesture::Scale => {
+            let from = (drag.start - drag.pivot).length();
+            if from < 1e-6 {
+                return;
+            }
+            let mut scale = ((at - drag.pivot).length() / from).max(0.01);
+            if snap {
+                scale = ((scale * 20.).round() / 20.).max(0.05);
+            }
+            drag.value = scale;
+            (Vec2::ZERO, 0., scale)
+        }
+    };
+    let Some(object) = doc.active_mut() else {
+        return;
+    };
+    let Some(original) = drag.snapshot.objects.iter().find(|o| o.id == object.id) else {
+        return;
+    };
+    let mut geometry = original.geometry.clone();
+    drag.atlas
+        .transform(&mut geometry, &drag.selected, translation, angle, scale);
+    if object.preserves_udim_assignment(&geometry) {
+        object.geometry = geometry;
+        doc.revision += 1;
+        drag.changed = true;
+        uv.error.clear();
+    } else {
+        uv.error = "Остров выходит за границы своего тайла UDIM".into();
+    }
+}
+
+fn finish_marquee(uv: &mut UvState, geometry: &document::MeshData) {
+    let Some(marquee) = uv.marquee.take() else {
+        return;
+    };
+    uv.view_revision += 1;
+    let area = Rect::from_corners(marquee.start, marquee.end);
+    match uv.select_mode {
+        SelectMode::Islands => {
+            let found = uv.atlas.islands_in(geometry, area);
+            if !marquee.additive {
+                uv.selected.clear();
+            }
+            uv.selected.extend(found);
+        }
+        SelectMode::Edges => {
+            if !marquee.additive {
+                uv.edges.clear();
+            }
+            for face in &geometry.faces {
+                for (a, b) in face.corners.iter().zip(face.corners.iter().cycle().skip(1)) {
+                    if area.contains(a.uv) && area.contains(b.uv) {
+                        uv.edges.insert(Edge::new(a.vertex, b.vertex));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn click_edge(uv: &mut UvState, geometry: &document::MeshData, edge: Option<Edge>, shift: bool, now: f64) {
+    let Some(edge) = edge else {
+        if !shift {
+            uv.edges.clear();
+        }
+        uv.last_click = None;
+        return;
+    };
+    let double = uv
+        .last_click
+        .is_some_and(|(time, previous)| previous == edge && now - time < 0.35);
+    if double {
+        let loop_edges = geometry.edge_loops(&BTreeSet::from([edge]));
+        uv.edges.extend(loop_edges);
+        uv.last_click = None;
+    } else {
+        if shift {
+            if !uv.edges.insert(edge) {
+                uv.edges.remove(&edge);
+            }
+        } else {
+            uv.edges = BTreeSet::from([edge]);
+        }
+        uv.last_click = Some((now, edge));
+    }
+    uv.view_revision += 1;
+}
+
 fn tile_delta(drag: &Drag, object: &Object, cursor: Option<Vec2>) -> Option<Vec2> {
+    if drag.gesture != Gesture::Move {
+        return None;
+    }
     if object.udim_tiles().next().is_none() {
         return None;
     }
@@ -92,6 +271,7 @@ pub(super) fn finish_drag(
     cursor: Option<Vec2>,
 ) -> Option<RelocationRequest> {
     let drag = uv.drag.take()?;
+    uv.view_revision += 1;
     if drag.tile_delta.is_some() {
         uv.overlay_revision += 1;
     }
@@ -213,7 +393,9 @@ fn restore_preview(doc: &mut Document, drag: &Drag) {
 }
 
 fn cancel_drag(uv: &mut UvState, editing: &mut State) {
+    uv.marquee = None;
     if let Some(drag) = uv.drag.take() {
+        uv.view_revision += 1;
         if drag.tile_delta.is_some() {
             uv.overlay_revision += 1;
         }
@@ -241,7 +423,9 @@ pub(super) fn handle(
     canvas: Query<(&ComputedNode, &UiGlobalTransform), With<ui::UvCanvas>>,
     model_canvas: Query<(&ComputedNode, &UiGlobalTransform), With<Canvas>>,
     controls: Query<(&ComputedNode, &UiGlobalTransform), With<Control>>,
+    overlays: Query<(&ComputedNode, &UiGlobalTransform), With<ui::UvOverlay>>,
     drawer: Res<DrawerMotion>,
+    time: Res<Time>,
 ) {
     let Some(index) = editor.viewing_model else {
         cancel_drag(&mut uv, &mut editing);
@@ -265,7 +449,13 @@ pub(super) fn handle(
     }) {
         cancel_drag(&mut uv, &mut editing);
     }
-    if !window.focused || keys.just_pressed(KeyCode::Escape) {
+    if !window.focused
+        || keys.just_pressed(KeyCode::Escape)
+        || (uv.drag.as_ref().is_some_and(|d| d.modal) && mouse.just_pressed(MouseButton::Right))
+    {
+        if keys.just_pressed(KeyCode::Escape) && uv.drag.is_none() {
+            uv.tool = Tool::Select;
+        }
         cancel_drag(&mut uv, &mut editing);
         uv.pan = None;
         uv.brush_at = None;
@@ -289,6 +479,9 @@ pub(super) fn handle(
         return;
     }
     let over = bounds.contains(cursor)
+        && !overlays
+            .iter()
+            .any(|(n, t)| !n.is_empty() && rect(n, t).contains(cursor))
         && !drawer.covers(cursor, &window)
         && !drawer.resizing
         && !editor.browser_popup
@@ -336,26 +529,124 @@ pub(super) fn handle(
         let after = point(&uv, bounds, cursor);
         uv.center += before - after;
     }
-    if over && !control {
+    let at = point(&uv, bounds, cursor);
+    let pixel = pixel(&uv, bounds);
+    let modal = uv.drag.as_ref().is_some_and(|d| d.modal);
+    let snap = uv.snap ^ control;
+    if over && !control && !modal {
         if keys.just_pressed(KeyCode::KeyF) {
             uv.fit(editing.documents.get(&index).and_then(Document::active));
         }
+        if keys.just_pressed(KeyCode::Digit1) {
+            uv.select_mode = SelectMode::Islands;
+            uv.hover = None;
+            uv.view_revision += 1;
+        }
+        if keys.just_pressed(KeyCode::Digit2) {
+            uv.select_mode = SelectMode::Edges;
+            uv.hover = None;
+            uv.view_revision += 1;
+        }
         if keys.just_pressed(KeyCode::KeyA) {
+            let edges_mode = uv.select_mode == SelectMode::Edges;
             if alt {
                 uv.selected.clear();
+                uv.edges.clear();
+            } else if edges_mode {
+                if let Some(object) = editing.documents.get(&index).and_then(Document::active) {
+                    uv.edges = object.geometry.edges().into_keys().collect();
+                }
             } else {
                 uv.selected = (0..uv.atlas.count).collect();
             }
+            uv.view_revision += 1;
         }
-        if keys.just_pressed(KeyCode::KeyR) {
-            uv.transform(index, &mut editing, std::f32::consts::FRAC_PI_2, 1.);
+        if uv.select_mode == SelectMode::Edges && !uv.edges.is_empty() && uv.drag.is_none() {
+            if keys.just_pressed(KeyCode::KeyC) {
+                uv.mark_seams(index, &mut editing, !shift);
+            }
+            if keys.just_pressed(KeyCode::KeyL) {
+                uv.select_loop(index, &editing);
+            }
+        }
+        if uv.drag.is_none() && !mouse.pressed(MouseButton::Left) {
+            let gesture = [
+                (KeyCode::KeyG, Gesture::Move),
+                (KeyCode::KeyR, Gesture::Rotate),
+                (KeyCode::KeyS, Gesture::Scale),
+            ]
+            .into_iter()
+            .find(|(key, _)| keys.just_pressed(*key));
+            if let Some((_, gesture)) = gesture
+                && let Some(doc) = editing.documents.get(&index)
+            {
+                start_gesture(&mut uv, doc, index, at, gesture, true);
+            }
         }
     }
     let Some(doc) = editing.documents.get_mut(&index) else {
         return;
     };
+    // Hover feedback is view-only and recomputed only when the cursor moves.
+    let hover_at = (over && uv.drag.is_none() && uv.marquee.is_none()).then_some(at);
+    if hover_at != uv.cursor {
+        uv.cursor = hover_at;
+        let hover = hover_at.and_then(|at| {
+            doc.active()
+                .and_then(|o| pick(&uv, &uv.display_geometry(index, o), at, pixel))
+        });
+        if hover != uv.hover {
+            uv.hover = hover;
+            uv.view_revision += 1;
+        }
+    }
+    // Modal G/R/S: the cursor drives the gesture until a click or Enter confirms it.
+    if let Some(mut drag) = uv.drag.take_if(|d| d.modal) {
+        let confirm = mouse.just_pressed(MouseButton::Left)
+            || keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
+        apply_gesture(&mut uv, doc, &mut drag, at, snap);
+        uv.view_revision += 1;
+        if confirm {
+            if drag.changed {
+                doc.checkpoint(drag.snapshot);
+                uv.reveal = 1.;
+            }
+        } else {
+            uv.drag = Some(drag);
+        }
+        return;
+    }
+    if let Some(marquee) = uv.marquee.as_mut() {
+        if mouse.pressed(MouseButton::Left) {
+            if marquee.end != at {
+                marquee.end = at;
+                uv.view_revision += 1;
+            }
+            return;
+        }
+        if let Some(object) = doc.active() {
+            let geometry = uv.display_geometry(index, object);
+            finish_marquee(&mut uv, &geometry);
+        }
+        return;
+    }
+    if over
+        && mouse.just_pressed(MouseButton::Left)
+        && !alt
+        && uv.select_mode == SelectMode::Edges
+    {
+        if let Some(object) = doc.active() {
+            let geometry = uv.display_geometry(index, object);
+            let edge = uv.atlas.edge_at(&geometry, at, EDGE_PICK_PIXELS * pixel);
+            if edge.is_none() {
+                uv.marquee = Some(BoxSelect { start: at, end: at, additive: shift });
+            } else {
+                click_edge(&mut uv, &geometry, edge, shift, time.elapsed_secs_f64());
+            }
+        }
+        return;
+    }
     if over && mouse.just_pressed(MouseButton::Left) && !alt {
-        let at = point(&uv, bounds, cursor);
         let object = doc.active();
         let hit = object.and_then(|o| uv.atlas.hit(&uv.display_geometry(index, o), at));
         if let Some(id) = hit {
@@ -366,31 +657,18 @@ pub(super) fn handle(
             } else if !uv.selected.contains(&id) {
                 uv.selected = BTreeSet::from([id]);
             }
-            if !uv.comparing
-                && uv.job.is_none()
-                && uv.proposal.is_none()
-                && !doc.paint_busy
-                && !doc.paint_pending
-                && uv.selected.contains(&id)
-            {
-                uv.drag = Some(Drag {
-                    model: index,
-                    source: doc.source.path.clone(),
-                    start: at,
-                    snapshot: doc.snapshot(),
-                    atlas: uv.atlas.clone(),
-                    selected: uv.selected.clone(),
-                    changed: false,
-                    tile_delta: None,
-                });
+            if uv.selected.contains(&id) {
+                start_gesture(&mut uv, doc, index, at, Gesture::Move, false);
             }
-        } else if !shift {
-            uv.selected.clear();
+            uv.view_revision += 1;
+        } else {
+            uv.marquee = Some(BoxSelect { start: at, end: at, additive: shift });
+            uv.view_revision += 1;
         }
+        return;
     }
     if mouse.pressed(MouseButton::Left) {
         if let Some(mut drag) = uv.drag.take() {
-            let at = point(&uv, bounds, cursor);
             let destination = doc
                 .active()
                 .and_then(|object| tile_delta(&drag, object, over.then_some(at)));
@@ -403,26 +681,42 @@ pub(super) fn handle(
                 uv.drag = Some(drag);
                 return;
             }
-            let delta = at - drag.start;
-            if drag.changed || delta.length() > 0.003 / uv.zoom {
-                if let Some(object) = doc.active_mut()
-                    && let Some(original) = drag.snapshot.objects.iter().find(|o| o.id == object.id)
-                {
-                    let mut geometry = original.geometry.clone();
-                    drag.atlas
-                        .transform(&mut geometry, &drag.selected, delta, 0., 1.);
-                    if object.preserves_udim_assignment(&geometry) {
-                        object.geometry = geometry;
-                        doc.revision += 1;
-                        drag.changed = true;
-                        uv.error.clear();
-                    } else {
-                        uv.error = "Остров выходит за границы своего тайла UDIM".into();
-                    }
-                }
-            }
+            apply_gesture(&mut uv, doc, &mut drag, at, snap);
             uv.drag = Some(drag);
             return;
+        }
+    }
+    // Pre-selection on the model: show which edge a click in edge mode would pick.
+    if !over
+        && uv.select_mode == SelectMode::Edges
+        && uv.tool == Tool::Select
+        && !mouse.pressed(MouseButton::Left)
+        && uv.model_cursor != Some(cursor)
+    {
+        uv.model_cursor = Some(cursor);
+        let mut hover = None;
+        if let Ok((n, t)) = model_canvas.single() {
+            let model_bounds = rect(n, t);
+            if model_bounds.contains(cursor)
+                && !drawer.covers(cursor, &window)
+                && !controls.iter().any(|(n, t)| !n.is_empty() && rect(n, t).contains(cursor))
+            {
+                if uv.bvh_stamp != Some((index, doc.revision)) {
+                    uv.bvh = Bvh::build(doc);
+                    uv.bvh_stamp = Some((index, doc.revision));
+                }
+                let (origin, direction) = model_input::ray(&viewer, model_bounds, cursor);
+                if let Some((id, face, _)) = uv.bvh.cast(origin, direction, None)
+                    && doc.active == Some(id)
+                    && let Some(object) = doc.active()
+                {
+                    hover = nearest_edge(&viewer, model_bounds, cursor, object, face).map(Hover::Edge);
+                }
+            }
+        }
+        if hover != uv.hover {
+            uv.hover = hover;
+            uv.view_revision += 1;
         }
     }
     let pressed = mouse.just_pressed(MouseButton::Left);
@@ -457,7 +751,18 @@ pub(super) fn handle(
                 }
                 let (origin, direction) = model_input::ray(&viewer, bounds, cursor);
                 if let Some((id, face, _)) = uv.bvh.cast(origin, direction, None) {
-                    if uv.tool == Tool::Wand && uv.job.is_none() && uv.proposal.is_none() {
+                    if uv.tool == Tool::Select
+                        && uv.select_mode == SelectMode::Edges
+                        && doc.active == Some(id)
+                        && pressed
+                    {
+                        let edge = doc.active().and_then(|object| {
+                            nearest_edge(&viewer, bounds, cursor, object, face)
+                        });
+                        if let Some(object) = doc.active() {
+                            click_edge(&mut uv, &object.geometry, edge, shift, time.elapsed_secs_f64());
+                        }
+                    } else if uv.tool == Tool::Wand && uv.job.is_none() && uv.proposal.is_none() {
                         if doc.active != Some(id) {
                             doc.select_object(id, false);
                         }
@@ -477,6 +782,25 @@ pub(super) fn handle(
         }
     }
     uv.brush_at = None;
+}
+
+/// Edge of the clicked face nearest to the cursor on screen.
+fn nearest_edge(viewer: &Viewer, bounds: Rect, cursor: Vec2, object: &Object, face: usize) -> Option<Edge> {
+    let face = object.geometry.faces.get(face)?;
+    let screen = |vertex: usize| {
+        model_input::project(
+            viewer,
+            bounds,
+            object.transform.transform_point(object.geometry.positions[vertex]),
+        )
+    };
+    face.edges()
+        .filter_map(|(a, b)| {
+            let distance = topology::segment_distance(cursor, screen(a)?, screen(b)?);
+            Some((distance, Edge::new(a, b)))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|(_, edge)| edge)
 }
 
 // Sample a screen-space brush through the same BVH used for picking. Rays stop at

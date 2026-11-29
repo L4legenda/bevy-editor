@@ -29,7 +29,7 @@ fn templates_produce_loadable_portable_projects_and_valid_glb_assets() {
     let scratch = Scratch::new();
     for (name, template, models) in [
         ("empty", Template::Empty, 0),
-        ("starter", Template::Starter, 2),
+        ("starter", Template::Starter, 3),
     ] {
         let root = scratch.0.join(name);
         let file = projects::create_project(&root, "Мой проект", template).unwrap();
@@ -54,28 +54,36 @@ fn templates_produce_loadable_portable_projects_and_valid_glb_assets() {
         assert!(raw["scenes"][0].get("cameras").is_none());
         assert!(!root.join("assets/levels").exists());
         if template == Template::Starter {
-            let character = &edits.models[1];
-            assert_eq!(character.asset, "characters/superhero_male.glb");
-            assert_eq!(project.catalog[1].asset, character.asset);
             assert!(project.asset_root.join("characters/LICENSE.txt").is_file());
-            let bytes = fs::read(project.asset_root.join(&character.asset)).unwrap();
-            let parsed = gltf::Gltf::from_slice(&bytes).unwrap();
-            assert_eq!(parsed.skins().next().unwrap().joints().count(), 65);
-            assert!(parsed.nodes().any(|node| {
-                node.skin().is_some()
-                    && node.mesh().is_some_and(|mesh| {
-                        mesh.primitives().any(|primitive| {
-                            let reader = primitive.reader(|_| parsed.blob.as_deref());
-                            reader.read_joints(0).is_some() && reader.read_weights(0).is_some()
+            for (index, asset) in [
+                "characters/superhero_male.glb",
+                "characters/superhero_female.glb",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let character = &edits.models[index + 1];
+                assert_eq!(character.asset, asset);
+                assert_eq!(project.catalog[index + 1].asset, asset);
+                let bytes = fs::read(project.asset_root.join(&character.asset)).unwrap();
+                let parsed = gltf::Gltf::from_slice(&bytes).unwrap();
+                assert_eq!(parsed.skins().next().unwrap().joints().count(), 65);
+                assert!(parsed.nodes().any(|node| {
+                    node.skin().is_some()
+                        && node.mesh().is_some_and(|mesh| {
+                            mesh.primitives().any(|primitive| {
+                                let reader = primitive.reader(|_| parsed.blob.as_deref());
+                                reader.read_joints(0).is_some() && reader.read_weights(0).is_some()
+                            })
                         })
-                    })
-            }));
-            assert!(parsed.images().next().is_some());
-            assert!(
-                parsed
-                    .images()
-                    .all(|image| matches!(image.source(), gltf::image::Source::View { .. }))
-            );
+                }));
+                assert!(parsed.images().next().is_some());
+                assert!(
+                    parsed
+                        .images()
+                        .all(|image| matches!(image.source(), gltf::image::Source::View { .. }))
+                );
+            }
         } else {
             assert!(!project.asset_root.join("characters").exists());
         }

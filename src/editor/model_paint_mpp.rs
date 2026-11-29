@@ -990,7 +990,7 @@ fn import(path: &Path, name: &str) -> Result<Imported> {
 
 pub(super) fn convert(source: &Path, target: &Path) -> io::Result<(PathBuf, ImportDetails)> {
     let (name, bytes, report) = prepare_conversion(source, target)?;
-    Ok((publish_project(target, &name, "MPP", &bytes)?, report))
+    Ok((publish_project(target, &name, "MPP", bytes)?, report))
 }
 
 pub(super) fn prepare_conversion(source: &Path, target: &Path) -> io::Result<(String, Vec<u8>, ImportDetails)> {
@@ -1373,7 +1373,8 @@ mod tests {
             settings.id_source,
             super::super::model_bake_settings::IdSource::VertexColors
         );
-        let scene = bevy::gltf::gltf::Gltf::from_slice(glb.data()).unwrap();
+        let editable = glb.editable_data().unwrap();
+        let scene = bevy::gltf::gltf::Gltf::from_slice(&editable).unwrap();
         let bin = scene.blob.as_deref().unwrap();
         let mesh = scene.meshes().next().unwrap();
         for (primitive, rgb) in mesh.primitives().zip([[127u8, 10, 35], [25, 150, 220]]) {

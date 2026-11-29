@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "assets": {
+    "5755d10d-4e29-49ee-9be2-06a070ddcef9": {
+      "path": "models/blue_block.glb",
+      "size": 1532,
+      "hash": "290ad2bbe3d8c16805a71edce04a62f04b54e395ac77e0398d04e9c1d26023d8"
+    },
+    "667ca2c6-9bf9-4df7-ab0c-0e44e51d6922": {
+      "path": "models/block.glb",
+      "size": 1532,
+      "hash": "ae1aacb123f208c12a4fa9d94c39a95a734b8a18e20fdd409c57fdc89968691c"
+    },
+    "f4a2fd20-2c75-4751-bbf2-1157bcb7ed78": {
+      "path": "scenes/workshop.glb",
+      "size": 1976,
+      "hash": "1b6e86b659c46d7c67673288550c826dd93e9c97940799138e35e3f2695b4b7f"
+    },
+    "f6bbc421-db71-4046-9bbe-e57ef61cd1aa": {
+      "path": "scenes/small_room.glb",
+      "size": 1868,
+      "hash": "4d238dbd5516bf5d90424577ec47ee451d87c8be0186ebd9f4498e0103cefebb"
+    }
+  }
+}

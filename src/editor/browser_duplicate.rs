@@ -127,6 +127,15 @@ fn duplicate_inner(root: &Path, source: &Path) -> io::Result<PathBuf> {
     if let Some(path) = &meta {
         copy_saved(path, &stage.0.join("meta"))?;
     }
+    let is_glb = source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
+    let edit_data = if is_glb {
+        optional_file(&root, &source.with_extension("editdata"))?
+    } else {
+        None
+    };
+    if let Some(path) = &edit_data {
+        copy_saved(path, &stage.0.join("editdata"))?;
+    }
     let layers = if browser::is_image(source) {
         optional_file(&root, &source.with_extension("pcraft"))?
     } else {
@@ -149,11 +158,17 @@ fn duplicate_inner(root: &Path, source: &Path) -> io::Result<PathBuf> {
         if native.is_some() {
             destinations.push(("layers", to.with_extension("pcraft")));
         }
+        if edit_data.is_some() {
+            destinations.push(("editdata", to.with_extension("editdata")));
+        }
         destinations.push(("file", to.clone()));
         // Reserve sidecar names even if the source does not currently have one.
         let mut reserved = vec![to.clone(), file_moves::meta_path(&to)];
         if browser::is_image(source) {
             reserved.push(to.with_extension("pcraft"));
+        }
+        if is_glb {
+            reserved.push(to.with_extension("editdata"));
         }
         let mut occupied = false;
         for path in reserved {

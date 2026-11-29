@@ -240,6 +240,8 @@ pub(super) struct Atlas {
     pub seams: Vec<Edge>,
     pub distortion: Vec<Vec<f32>>,
     pub angular_p95: Option<f32>,
+    /// Islands that share texels with another island.
+    pub overlapping: BTreeSet<usize>,
 }
 impl Atlas {
     #[cfg(test)]
@@ -248,6 +250,16 @@ impl Atlas {
     }
 
     pub fn with_offsets(mesh: &Geometry, offset: impl Fn(usize) -> Vec2) -> Self {
+        Self::build(mesh, offset, false)
+    }
+
+    /// Editor view: marked seams already split islands, even before the UVs
+    /// themselves are pulled apart, so a cut part can be picked and moved.
+    pub fn with_cuts(mesh: &Geometry, offset: impl Fn(usize) -> Vec2) -> Self {
+        Self::build(mesh, offset, true)
+    }
+
+    fn build(mesh: &Geometry, offset: impl Fn(usize) -> Vec2, cuts: bool) -> Self {
         let mut parent: Vec<_> = (0..mesh.faces.len()).collect();
         fn root(parent: &mut [usize], mut i: usize) -> usize {
             while parent[i] != i {
@@ -273,10 +285,13 @@ impl Atlas {
             }
         }
         for (edge, adjacent) in uv_edge_uses(mesh) {
+            let cut = cuts && mesh.uv_seams.contains(&edge);
             if uv_split(&adjacent, |face, neighbor| {
-                let x = root(&mut parent, face);
-                let y = root(&mut parent, neighbor);
-                parent[y] = x;
+                if !cut {
+                    let x = root(&mut parent, face);
+                    let y = root(&mut parent, neighbor);
+                    parent[y] = x;
+                }
             }) {
                 atlas.seams.push(edge);
             }
@@ -338,6 +353,116 @@ impl Atlas {
         }
         None
     }
+    /// Rasterizes islands into a coarse texel grid over the UV bounds; a cell
+    /// claimed by two islands marks both. Slivers thinner than a cell are skipped.
+    pub fn find_overlaps(&mut self, mesh: &Geometry, resolution: usize) {
+        self.overlapping.clear();
+        if self.count < 2 {
+            return;
+        }
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = Vec2::splat(f32::NEG_INFINITY);
+        for c in mesh.faces.iter().flat_map(|f| &f.corners) {
+            min = min.min(c.uv);
+            max = max.max(c.uv);
+        }
+        let extent = (max - min).max_element();
+        if !extent.is_finite() || extent <= 1e-9 {
+            return;
+        }
+        let cell = extent / resolution as f32;
+        let cols = (((max.x - min.x) / cell).ceil() as usize).clamp(1, resolution);
+        let rows = (((max.y - min.y) / cell).ceil() as usize).clamp(1, resolution);
+        let mut owner = vec![u32::MAX; cols * rows];
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            let island = self.islands[fi] as u32;
+            for t in mesh.triangles(face) {
+                let [a, b, c] = t.map(|i| (face.corners[i].uv - min) / cell);
+                let area = (b - a).perp_dot(c - a);
+                if area.abs() < 1e-12 {
+                    continue;
+                }
+                let lo = a.min(b).min(c).floor().max(Vec2::ZERO);
+                let hi = a.max(b).max(c).ceil().min(Vec2::new(cols as f32, rows as f32));
+                for y in lo.y as usize..hi.y as usize {
+                    for x in lo.x as usize..hi.x as usize {
+                        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                        let w = [(b - a).perp_dot(p - a), (c - b).perp_dot(p - b), (a - c).perp_dot(p - c)];
+                        if !(w.iter().all(|&v| v * area.signum() > 0.)) {
+                            continue;
+                        }
+                        let slot = &mut owner[y * cols + x];
+                        if *slot == u32::MAX {
+                            *slot = island;
+                        } else if *slot != island {
+                            self.overlapping.insert(*slot as usize);
+                            self.overlapping.insert(island as usize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nearest mesh edge whose UV segment lies within `radius` of `p`.
+    pub fn edge_at(&self, mesh: &Geometry, p: Vec2, radius: f32) -> Option<Edge> {
+        let mut best = None;
+        let mut nearest = radius;
+        for face in &mesh.faces {
+            for (a, b) in face.corners.iter().zip(face.corners.iter().cycle().skip(1)) {
+                let distance = segment_distance(p, a.uv, b.uv);
+                if distance <= nearest {
+                    nearest = distance;
+                    best = Some(Edge::new(a.vertex, b.vertex));
+                }
+            }
+        }
+        best
+    }
+
+    /// UV-space bounds of the selected islands.
+    pub fn bounds(&self, mesh: &Geometry, selected: &BTreeSet<usize>) -> Option<Rect> {
+        let mut rect: Option<Rect> = None;
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if self.islands.get(fi).is_some_and(|id| selected.contains(id)) {
+                for c in &f.corners {
+                    rect = Some(rect.map_or(Rect::from_corners(c.uv, c.uv), |r| {
+                        r.union_point(c.uv)
+                    }));
+                }
+            }
+        }
+        rect
+    }
+
+    /// Islands with at least one face centroid inside `area`.
+    pub fn islands_in(&self, mesh: &Geometry, area: Rect) -> BTreeSet<usize> {
+        mesh.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let sum = f.corners.iter().map(|c| c.uv).sum::<Vec2>();
+                area.contains(sum / f.corners.len().max(1) as f32)
+            })
+            .filter_map(|(fi, _)| self.islands.get(fi).copied())
+            .collect()
+    }
+
+    /// Flip the selection around its own center: `axis` 0 mirrors U, 1 mirrors V.
+    pub fn flip(&self, mesh: &mut Geometry, selected: &BTreeSet<usize>, axis: usize) {
+        let Some(bounds) = self.bounds(mesh, selected) else {
+            return;
+        };
+        let pivot = bounds.center();
+        for (fi, f) in mesh.faces.iter_mut().enumerate() {
+            if selected.contains(&self.islands[fi]) {
+                for corner in &mut f.corners {
+                    corner.uv[axis] = 2. * pivot[axis] - corner.uv[axis];
+                }
+            }
+        }
+    }
+
     pub fn transform(
         &self,
         mesh: &mut Geometry,
@@ -371,6 +496,40 @@ impl Atlas {
             }
         }
     }
+}
+
+pub(super) fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0., 1.);
+    p.distance(a + ab * t)
+}
+
+/// Corner edges (face, corner) drawn as island outlines: open borders, UV splits
+/// and marked seams. Every other edge is interior to its island.
+pub(super) fn outline(mesh: &Geometry) -> BTreeSet<(usize, usize)> {
+    let mut uses = BTreeMap::<Edge, Vec<(usize, usize, Vec2, Vec2)>>::new();
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        let n = face.corners.len();
+        for ci in 0..n {
+            let (a, b) = (&face.corners[ci], &face.corners[(ci + 1) % n]);
+            let (a, b) = if a.vertex < b.vertex { (a, b) } else { (b, a) };
+            uses.entry(Edge::new(a.vertex, b.vertex)).or_default().push((fi, ci, a.uv, b.uv));
+        }
+    }
+    let mut result = BTreeSet::new();
+    for (edge, list) in uses {
+        let cut = mesh.uv_seams.contains(&edge);
+        for (i, &(face, corner, a, b)) in list.iter().enumerate() {
+            let shared = !cut
+                && list.iter().enumerate().any(|(j, &(other, _, c, d))| {
+                    i != j && other != face && a.abs_diff_eq(c, 1e-6) && b.abs_diff_eq(d, 1e-6)
+                });
+            if !shared {
+                result.insert((face, corner));
+            }
+        }
+    }
+    result
 }
 
 // Ratio of singular values of the per-triangle surface-to-UV Jacobian.
@@ -418,6 +577,76 @@ mod tests {
                 smooth: true,
             }],
         }
+    }
+    fn split_quad() -> Geometry {
+        let positions = vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+        let face = |vertices: [usize; 3]| Face {
+            corners: vertices
+                .iter()
+                .map(|&v| {
+                    let mut c = Corner::new(v);
+                    c.uv = positions[v].truncate() * 0.5;
+                    c
+                })
+                .collect(),
+            material: 0,
+            smooth: false,
+        };
+        Geometry {
+            loose_edges: default(),
+            uv_seams: default(),
+            faces: vec![face([0, 1, 2]), face([0, 2, 3])],
+            positions,
+        }
+    }
+    #[test]
+    fn uv_marked_seam_splits_editor_islands_but_not_bake_islands() {
+        let mut mesh = split_quad();
+        assert_eq!(Atlas::with_cuts(&mesh, |_| Vec2::ZERO).count, 1);
+        assert_eq!(outline(&mesh).len(), 4, "diagonal is interior");
+        mesh.uv_seams.insert(Edge::new(0, 2));
+        let atlas = Atlas::with_cuts(&mesh, |_| Vec2::ZERO);
+        assert_eq!(atlas.count, 2);
+        assert_eq!(Atlas::with_offsets(&mesh, |_| Vec2::ZERO).count, 1);
+        assert_eq!(outline(&mesh).len(), 6, "cut edge outlines both sides");
+        // Moving one half pulls the UVs apart; the other half keeps its corners.
+        let before = mesh.faces[1].clone();
+        atlas.transform(&mut mesh, &BTreeSet::from([atlas.islands[0]]), Vec2::X, 0., 1.);
+        assert_eq!(mesh.faces[1], before);
+        assert_eq!(Atlas::new(&mesh).count, 2);
+    }
+    #[test]
+    fn uv_overlaps_mark_only_islands_sharing_texels() {
+        let mut mesh = split_quad();
+        mesh.uv_seams.insert(Edge::new(0, 2));
+        let mut atlas = Atlas::with_cuts(&mesh, |_| Vec2::ZERO);
+        atlas.find_overlaps(&mesh, 64);
+        assert!(atlas.overlapping.is_empty(), "touching halves do not overlap");
+        let moved = BTreeSet::from([atlas.islands[0]]);
+        atlas.transform(&mut mesh, &moved, Vec2::new(-0.2, 0.2), 0., 1.);
+        atlas.find_overlaps(&mesh, 64);
+        assert_eq!(atlas.overlapping.len(), 2);
+        atlas.transform(&mut mesh, &moved, Vec2::new(2., 0.), 0., 1.);
+        atlas.find_overlaps(&mesh, 64);
+        assert!(atlas.overlapping.is_empty());
+    }
+    #[test]
+    fn uv_edge_pick_box_select_and_flip() {
+        let mesh = split_quad();
+        let atlas = Atlas::with_cuts(&mesh, |_| Vec2::ZERO);
+        assert_eq!(atlas.edge_at(&mesh, Vec2::new(0.25, 0.01), 0.02), Some(Edge::new(0, 1)));
+        assert_eq!(atlas.edge_at(&mesh, Vec2::new(0.26, 0.24), 0.02), Some(Edge::new(0, 2)));
+        assert_eq!(atlas.edge_at(&mesh, Vec2::new(0.9, 0.9), 0.02), None);
+        let all = BTreeSet::from([0]);
+        assert_eq!(atlas.islands_in(&mesh, Rect::new(0., 0., 0.5, 0.5)), all);
+        assert!(atlas.islands_in(&mesh, Rect::new(0.6, 0.6, 1., 1.)).is_empty());
+        let bounds = atlas.bounds(&mesh, &all).unwrap();
+        assert_eq!((bounds.min, bounds.max), (Vec2::ZERO, Vec2::splat(0.5)));
+        let mut flipped = mesh.clone();
+        atlas.flip(&mut flipped, &all, 0);
+        assert_eq!(flipped.faces[0].corners[0].uv, Vec2::new(0.5, 0.));
+        assert_eq!(flipped.faces[0].corners[2].uv, Vec2::new(0., 0.5));
+        assert_eq!(flipped.positions, mesh.positions);
     }
     #[test]
     fn uv_angular_heatmap_uses_singular_ratio_and_surface_area_percentiles() {

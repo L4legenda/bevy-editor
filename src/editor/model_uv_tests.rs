@@ -232,6 +232,11 @@ fn uv_moves_islands_between_udim_tiles_with_paint_and_history() {
             selected,
             changed: false,
             tile_delta: None,
+            gesture: Gesture::Move,
+            pivot: start,
+            modal: false,
+            value: 0.,
+            current: start,
         }
     };
     uv.drag = Some(drag(&editing.documents[&0], 0, Vec2::new(0.15, 0.3)));
@@ -965,6 +970,36 @@ fn gpu_uv_workspace_unwraps_previews_edits_and_saves_without_scene_changes() {
         .write_message(Action::ModelView(ModelViewAction::Edit(EditAction::Undo)));
     warm(&mut app, 4);
     assert_eq!(app.world().resource::<State>().documents[&0].objects, after);
+    // Edge mode: pick a face outline, cut it as a seam through the toolbar, then undo.
+    click(&mut app, window, |a| {
+        matches!(
+            a,
+            Action::ModelView(ModelViewAction::Uv(UvAction::SelectMode(SelectMode::Edges)))
+        )
+    });
+    let outline: BTreeSet<_> = after[0].geometry.faces[0]
+        .edges()
+        .map(|(a, b)| crate::editor::model_mesh::Edge::new(a, b))
+        .collect();
+    app.world_mut().resource_mut::<UvState>().edges = outline.clone();
+    warm(&mut app, 2);
+    click(&mut app, window, |a| {
+        matches!(a, Action::ModelView(ModelViewAction::Uv(UvAction::MarkSeam)))
+    });
+    assert!(outline.is_subset(
+        &app.world().resource::<State>().documents[&0].objects[0].geometry.uv_seams
+    ));
+    capture_when(&mut app, &target, &out.join("08-uv-edges-cut.png"), |_| true);
+    app.world_mut()
+        .write_message(Action::ModelView(ModelViewAction::Edit(EditAction::Undo)));
+    warm(&mut app, 4);
+    assert_eq!(app.world().resource::<State>().documents[&0].objects, after);
+    click(&mut app, window, |a| {
+        matches!(
+            a,
+            Action::ModelView(ModelViewAction::Uv(UvAction::SelectMode(SelectMode::Islands)))
+        )
+    });
     // Cancellation must leave both mesh data and history untouched.
     let undo_count = app.world().resource::<State>().documents[&0].undo.len();
     click(&mut app, window, |a| {
@@ -1027,4 +1062,42 @@ fn gpu_uv_workspace_unwraps_previews_edits_and_saves_without_scene_changes() {
         directory.to_string_lossy().as_bytes(),
     )
     .unwrap();
+}
+
+#[test]
+fn uv_cut_marks_seams_splits_islands_and_clears_them() {
+    use crate::editor::model_mesh::{Corner, Edge, Face};
+    let mut doc = document_fixture();
+    let positions = vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+    let face = |vertices: [usize; 3]| Face {
+        corners: vertices
+            .iter()
+            .map(|&v| {
+                let mut c = Corner::new(v);
+                c.uv = positions[v].truncate() * 0.5;
+                c
+            })
+            .collect(),
+        material: 0,
+        smooth: false,
+    };
+    let mut mesh = Geometry::default();
+    mesh.faces = vec![face([0, 1, 2]), face([0, 2, 3])];
+    mesh.positions = positions.clone();
+    doc.objects[0].geometry = mesh.into();
+    doc.mode = Mode::Uv;
+    let mut state = State::default();
+    state.documents.insert(0, doc);
+    let mut uv = UvState::default();
+    uv.rebuild(0, &state.documents[&0]);
+    assert_eq!(uv.atlas.count, 1);
+    uv.edges = BTreeSet::from([Edge::new(0, 2), Edge::new(7, 9)]);
+    uv.mark_seams(0, &mut state, true);
+    let doc = &state.documents[&0];
+    assert_eq!(doc.active().unwrap().geometry.uv_seams, BTreeSet::from([Edge::new(0, 2)]));
+    assert!(uv.status.contains("1 → 2"), "{}", uv.status);
+    uv.rebuild(0, doc);
+    assert_eq!(uv.atlas.count, 2);
+    uv.mark_seams(0, &mut state, false);
+    assert!(state.documents[&0].active().unwrap().geometry.uv_seams.is_empty());
 }

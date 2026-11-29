@@ -35,6 +35,7 @@ game = [
     "bevy/x11",
 ]
 editor = [
+    "dep:base64",
     "dep:tempfile",
     "dep:notify",
     "dep:async-channel",

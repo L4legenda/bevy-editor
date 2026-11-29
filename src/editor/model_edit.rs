@@ -431,7 +431,8 @@ impl State {
                 .is_some_and(|last| doc.mode == Mode::Edit && last.revision == doc.revision),
             EditAction::Undo => !doc.undo.is_empty() && self.gesture.is_none(),
             EditAction::Redo => !doc.redo.is_empty() && self.gesture.is_none(),
-            EditAction::Save => doc.dirty() || doc.paint_busy || doc.paint_set_changed() || doc.model_camera_changed(),
+            EditAction::Save => doc.dirty() || doc.paint_busy || doc.paint_set_changed()
+                || doc.model_camera_changed() || doc.source.needs_editdata(),
             EditAction::Element(_) => doc.mode == Mode::Edit,
             EditAction::CreateMaterial | EditAction::AssignMaterial { .. } => {
                 doc.can_assign_material() && self.gesture.is_none() && !doc.paint_busy
@@ -581,8 +582,8 @@ pub(super) fn initialize(
     };
     let result = (|| {
         let source = document::glb::Glb::load(&path)?;
-        let parsed =
-            bevy::gltf::gltf::Gltf::from_slice(source.data()).map_err(|e| e.to_string())?;
+        let editable = source.editable_data()?;
+        let parsed = bevy::gltf::gltf::Gltf::from_slice(&editable).map_err(|e| e.to_string())?;
         let blob = parsed.blob.as_deref().unwrap_or_default();
         let mut objects = Vec::new();
         let mut pool = HashMap::new();
@@ -629,10 +630,8 @@ pub(super) fn initialize(
                 {
                     return Err("Матрица объекта содержит сдвиг или нулевой масштаб; примените трансформации в исходном файле".into());
                 }
-                let loaded = ctx
-                    .asset
-                    .meshes
-                    .get(mesh.index())
+                let loaded = ctx.source.runtime_mesh_index(node.index(), mesh.index())
+                    .and_then(|index| ctx.asset.meshes.get(index))
                     .and_then(|h| ctx.gltf_meshes.get(h))
                     .ok_or("Геометрия ещё не загружена")?;
                 let mut geometry = Geometry::default();

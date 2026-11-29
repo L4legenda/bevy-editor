@@ -1,4 +1,5 @@
 use super::*;
+use std::{fs::OpenOptions, io::Write};
 use crate::editor::{
     model_document::{Document, MaterialSlot, Operation},
     model_mesh::{Corner, Face, Geometry},
@@ -276,13 +277,15 @@ fn bake_settings_survive_glb_reopen_move_and_document_undo() {
     assert_eq!(read.json["extras"]["keep"], 7);
     let path = read.json["extras"]["bevy_editor_bake_settings"]["high_poly"].as_str().unwrap();
     assert_eq!(Path::new(path), Path::new("source").join("high.obj"));
-    let bytes = fs::read(&model).unwrap();
     let reopened = Document::new(read, doc.objects.clone());
     assert_eq!(reopened.bake_settings, settings);
     assert!(!reopened.dirty());
 
     let moved = parent.join("moved/model.glb");
-    let moved = Glb::parse(moved.clone(), bytes).unwrap();
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&model, &moved).unwrap();
+    fs::rename(model.with_extension("editdata"), moved.with_extension("editdata")).unwrap();
+    let moved = Glb::load(&moved).unwrap();
     let mut restored = bake::read(&moved.json, &moved.path);
     assert_eq!(restored.high_poly.take(), Some(parent.join("moved/source/high.obj")));
     assert_eq!(restored.cage, Some(external_cage));
@@ -595,7 +598,8 @@ fn model_glb_paint_round_trip_keeps_layers_and_flattened_standard_material() {
     let len=loaded.json["bufferViews"][view]["byteLength"].as_u64().unwrap()as usize;
     let png=image::load_from_memory(&loaded.bin[start..start+len]).unwrap().to_rgba8();
     assert_eq!(png.get_pixel(4,4).0,[128,0,128,255]);
-    let parsed = bevy::gltf::gltf::Gltf::from_slice(loaded.data()).unwrap();
+    let editable = loaded.editable_data().unwrap();
+    let parsed = bevy::gltf::gltf::Gltf::from_slice(&editable).unwrap();
     let specular = parsed.materials().nth(mat).unwrap().specular().unwrap();
     assert_eq!(specular.specular_factor(), 1.0);
     assert_eq!(specular.specular_color_factor(), [0.8, 0.9, 1.0]);
@@ -977,7 +981,8 @@ fn model_glb_saved_cube_reopens_with_six_editable_quads() {
 
 pub(in crate::editor) fn import_geometry(source: &Glb) -> Result<Geometry, String> {
     use crate::editor::model_document::from_mesh_with_topology;
-    let parsed = bevy::gltf::gltf::Gltf::from_slice(source.data()).unwrap();
+    let editable = source.editable_data()?;
+    let parsed = bevy::gltf::gltf::Gltf::from_slice(&editable).unwrap();
     let mesh = parsed.nodes().find_map(|node| node.mesh()).unwrap();
     let blob = parsed.blob.as_ref().unwrap();
     let topology = &source.json["meshes"][mesh.index()]["extras"]["bevy_editor_topology"];
@@ -1464,9 +1469,17 @@ fn game_export_uses_unsaved_document_changes_without_saving_the_source() {
     assert!(document.objects[0].materials[0].paint.is_some());
 
     document.save().unwrap();
+    let game = fs::read(&path).unwrap();
+    let game_model = Glb::parse(path.clone(), game).unwrap();
+    assert!(!game_model.json.to_string().contains("bevy_editor_"));
+    let edit_data: Value = serde_json::from_slice(&fs::read(path.with_extension("editdata")).unwrap()).unwrap();
+    assert_eq!(edit_data["version"], 1);
     let saved = Glb::load(&path).unwrap();
     let mesh = saved.json["nodes"][0]["mesh"].as_u64().unwrap() as usize;
     let primitive = &saved.json["meshes"][mesh]["primitives"][0];
+    assert_eq!(saved.runtime_mesh_index(0, mesh), Some(0));
+    let game = gltf::Gltf::from_slice(game_model.data()).unwrap();
+    assert_eq!(game_export_pbr_images(&game), images);
     let paint = saved.paint_surface(primitive).unwrap().unwrap();
     assert!(paint.stack.layers[0].mask.is_some());
     fs::remove_dir_all(folder).unwrap();

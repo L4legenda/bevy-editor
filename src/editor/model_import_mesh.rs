@@ -7,7 +7,6 @@ use super::{
 };
 use crate::runtime::fbx::{geometry_matrix, load_mesh_file, load_obj_with_materials, rgb, scalar};
 use bevy::prelude::*;
-use bevy_scene_format::{Revision, atomic_write};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -63,6 +62,7 @@ pub(super) fn convert(
     if bytes.len() > 512 * 1024 * 1024 {
         return Err("Преобразованный GLB превышает 512 МиБ".into());
     }
+    let (game, edit_data) = Glb::split_editable(path, bytes)?;
     for suffix in 1..10_000 {
         let file = if suffix == 1 {
             format!("{name}.glb")
@@ -73,15 +73,15 @@ pub(super) fn convert(
         if std::fs::symlink_metadata(&destination).is_ok() {
             continue;
         }
-        match atomic_write(&destination, &bytes, Revision::Missing) {
-            Ok(_) => {
+        match Glb::publish_new(&destination, &game, &edit_data) {
+            Ok(()) => {
                 return Ok(ImportedMesh {
                     name: PathBuf::from(file),
                     warnings: images.warnings,
                     unwrapped_sets,
                 });
             }
-            Err(_) if std::fs::symlink_metadata(&destination).is_ok() => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.to_string()),
         }
     }

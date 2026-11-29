@@ -17,9 +17,10 @@ pub(super) struct UvSeams;
 pub(super) struct AssetsState {
     pub(super) checker: Option<Handle<StandardMaterial>>,
     pub(super) flat: Option<Handle<StandardMaterial>>,
+    blend: Option<Handle<StandardMaterial>>,
     entities: Vec<Entity>,
     meshes: Vec<Handle<Mesh>>,
-    stamp: Option<(usize, usize, u64, bool, Vec<usize>, u32, u64)>,
+    stamp: Option<(usize, usize, u64, bool, Vec<usize>, u32, u64, u64)>,
     overlay: Option<Entity>,
     overlay_key: Option<(Entity, usize, u64, bool, u64)>,
     overlay_material: Option<Handle<StandardMaterial>>,
@@ -69,6 +70,10 @@ impl Drawing {
             self.colors.push(color.to_linear().to_f32_array());
         }
     }
+    fn quad(&mut self, a: Vec2, b: Vec2, depth: f32, color: Color) {
+        self.triangle([a, Vec2::new(b.x, a.y), b], depth, color);
+        self.triangle([a, b, Vec2::new(a.x, b.y)], depth, color);
+    }
     fn line(&mut self, a: Vec2, b: Vec2, depth: f32, width: f32, color: Color) {
         let n = (b - a).perp().normalize_or_zero() * width * 0.5;
         self.triangle([a + n, a - n, b + n], depth, color);
@@ -86,8 +91,8 @@ impl Drawing {
     }
 }
 fn hue(id: usize) -> Color {
-    let h = (id as f32 * 0.618034).fract();
-    Color::hsl(h * 360., 0.46, 0.56)
+    let h = (id as f32 * 0.618034 + 0.52).fract();
+    Color::hsl(h * 360., 0.5, 0.6)
 }
 pub(super) fn refresh(
     mut commands: Commands,
@@ -157,6 +162,7 @@ pub(super) fn refresh(
         uv.selected.iter().copied().collect(),
         line_key,
         uv.overlay_revision,
+        uv.view_revision,
     );
     if cache.stamp.as_ref() == Some(&stamp) {
         return;
@@ -175,61 +181,141 @@ pub(super) fn refresh(
             ..default()
         }));
     }
+    if cache
+        .blend
+        .as_ref()
+        .is_none_or(|h| !materials.contains(h.id()))
+    {
+        cache.blend = Some(materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }));
+    }
     for entity in std::mem::take(&mut cache.entities) {
         commands.entity(entity).try_despawn();
     }
     cache.meshes.clear();
     let geometry = uv.display_geometry(index, object);
-    let mut backdrop = Drawing::default();
     let mut offsets: BTreeSet<_> = object.udim_tiles().map(|tile| tile.offset().as_ivec2().to_array()).collect();
     if offsets.is_empty() || object.materials.iter().any(|slot| slot.udim().is_none()) {
         offsets.insert([0, 0]);
     }
+    let mut backdrop = Drawing::default();
+    let mut grid = Drawing::default();
     for [u, v] in &offsets {
         let offset = Vec2::new(*u as f32, *v as f32);
-        for x in 0..16 {
-            for y in 0..16 {
-                let a = offset + Vec2::new(x as f32 / 16., y as f32 / 16.);
-                let b = a + Vec2::splat(1. / 16.);
-                let color = if (x + y) % 2 == 0 {
-                    Color::srgb(0.065, 0.085, 0.115)
-                } else {
-                    Color::srgb(0.08, 0.10, 0.13)
-                };
-                backdrop.triangle([a, Vec2::new(b.x, a.y), b], -0.02, color);
-                backdrop.triangle([a, b, Vec2::new(a.x, b.y)], -0.02, color);
+        // Quiet two-tone checker: reads as "texture space" without competing with islands.
+        for x in 0..8 {
+            for y in 0..8 {
+                let a = offset + Vec2::new(x as f32, y as f32) / 8.;
+                let b = a + Vec2::splat(1. / 8.);
+                let color = if (x + y) % 2 == 0 { TILE_DARK } else { TILE_LIGHT };
+                backdrop.quad(a, b, -0.03, color);
             }
         }
+        for step in 1..16 {
+            let t = step as f32 / 16.;
+            let (w, color) = match step {
+                8 => (1.1, GRID_MAJOR),
+                4 | 12 => (0.9, GRID_MID),
+                _ => (0.7, GRID_MINOR),
+            };
+            grid.line(offset + Vec2::new(t, 0.), offset + Vec2::new(t, 1.), -0.02, width * w, color);
+            grid.line(offset + Vec2::new(0., t), offset + Vec2::new(1., t), -0.02, width * w, color);
+        }
+        for (a, b) in [
+            (Vec2::ZERO, Vec2::X),
+            (Vec2::X, Vec2::ONE),
+            (Vec2::ONE, Vec2::Y),
+            (Vec2::Y, Vec2::ZERO),
+        ] {
+            grid.line(a + offset, b + offset, -0.015, width * 1.6, TILE_BORDER);
+        }
     }
-    let mut faces = Drawing::default();
+    let mut fills = Drawing::default();
     let mut lines = Drawing::default();
     let shades = Shades::new(index, &uv, doc, object);
+    let outline = topology::outline(&geometry);
+    let hovered_island = match uv.hover {
+        Some(Hover::Island(id)) => Some(id),
+        _ => None,
+    };
+    let edges_mode = uv.select_mode == SelectMode::Edges;
     for (fi, face) in geometry.faces.iter().enumerate() {
         let id = uv.atlas.islands.get(fi).copied().unwrap_or(0);
         let selected = uv.selected.contains(&id);
-        let color = if selected {
-            Color::srgb(0.95, 0.72, 0.32)
+        let hovered = hovered_island == Some(id);
+        let overlapped = uv.atlas.overlapping.contains(&id);
+        let base = if selected {
+            SELECTED
+        } else if overlapped {
+            OVERLAP
         } else {
             hue(id)
         };
+        let fill = base.with_alpha(match (selected, hovered) {
+            (true, _) => 0.42,
+            (false, true) => 0.36,
+            _ if overlapped => 0.3,
+            _ if edges_mode => 0.12,
+            _ => 0.2,
+        });
         for (ti, triangle) in geometry.triangles(face).into_iter().enumerate() {
             let shade = shades
                 .color(&uv, fi, ti, triangle.map(|i| face.corners[i].vertex))
-                .unwrap_or(color);
-            faces.triangle(triangle.map(|i| face.corners[i].uv), 0., shade);
+                .map(|c| c.with_alpha(0.85))
+                .unwrap_or(fill);
+            fills.triangle(triangle.map(|i| face.corners[i].uv), 0., shade);
         }
-        for (a, b) in face.corners.iter().zip(face.corners.iter().cycle().skip(1)) {
-            lines.line(
-                a.uv,
-                b.uv,
-                0.003,
-                width * if selected { 1.7 } else { 0.8 },
-                if selected {
-                    Color::srgb(1., 0.88, 0.55)
+        let n = face.corners.len();
+        for ci in 0..n {
+            let (a, b) = (&face.corners[ci], &face.corners[(ci + 1) % n]);
+            let edge = Edge::new(a.vertex, b.vertex);
+            let border = outline.contains(&(fi, ci));
+            let (depth, w, color) = if uv.edges.contains(&edge) {
+                (0.008, 2.6, EDGE_SELECTED)
+            } else if uv.hover == Some(Hover::Edge(edge)) {
+                (0.007, 2.4, EDGE_HOVER)
+            } else if geometry.uv_seams.contains(&edge) {
+                (0.006, 2., SEAM)
+            } else if border {
+                let color = if selected {
+                    SELECTED_OUTLINE
+                } else if overlapped {
+                    OVERLAP
                 } else {
-                    Color::srgb(0.11, 0.16, 0.22)
-                },
-            );
+                    mix(base, Color::WHITE, 0.35)
+                };
+                (0.005, if selected { 1.9 } else { 1.3 }, color)
+            } else {
+                let color = if selected {
+                    SELECTED.with_alpha(0.75)
+                } else {
+                    mix(base, TILE_DARK, 0.45)
+                };
+                (0.004, if edges_mode { 0.9 } else { 0.7 }, color)
+            };
+            lines.line(a.uv, b.uv, depth, width * w, color);
+        }
+    }
+    if edges_mode {
+        // Endpoints of selected edges make short selections readable at any zoom.
+        let mut points = BTreeSet::new();
+        for face in &geometry.faces {
+            for (a, b) in face.corners.iter().zip(face.corners.iter().cycle().skip(1)) {
+                if uv.edges.contains(&Edge::new(a.vertex, b.vertex)) {
+                    points.insert((a.uv.x.to_bits(), a.uv.y.to_bits()));
+                    points.insert((b.uv.x.to_bits(), b.uv.y.to_bits()));
+                }
+            }
+        }
+        for (x, y) in points.into_iter().take(20_000) {
+            let p = Vec2::new(f32::from_bits(x), f32::from_bits(y));
+            lines.quad(p - Vec2::splat(width * 2.2), p + Vec2::splat(width * 2.2), 0.009, EDGE_SELECTED);
         }
     }
     if let Some(drag) = &uv.drag
@@ -241,28 +327,44 @@ pub(super) fn refresh(
                 continue;
             }
             for (a, b) in face.corners.iter().zip(face.corners.iter().cycle().skip(1)) {
-                lines.line(a.uv + delta, b.uv + delta, 0.01, width * 2., Color::srgb(1., 0.88, 0.55));
+                lines.line(a.uv + delta, b.uv + delta, 0.01, width * 2., SELECTED_OUTLINE);
             }
         }
     }
-    for [u, v] in offsets {
-        let offset = Vec2::new(u as f32, v as f32);
-        for (a, b) in [
-            (Vec2::ZERO, Vec2::X),
-            (Vec2::X, Vec2::ONE),
-            (Vec2::ONE, Vec2::Y),
-            (Vec2::Y, Vec2::ZERO),
+    let mut glass = Drawing::default();
+    if let Some(drag) = &uv.drag
+        && drag.gesture != Gesture::Move
+    {
+        // Pivot cross and a rubber band to the cursor for rotate / scale.
+        let pivot = drag.pivot;
+        let arm = width * 9.;
+        lines.line(pivot - Vec2::X * arm, pivot + Vec2::X * arm, 0.012, width * 1.6, EDGE_SELECTED);
+        lines.line(pivot - Vec2::Y * arm, pivot + Vec2::Y * arm, 0.012, width * 1.6, EDGE_SELECTED);
+        dashed(&mut lines, pivot, drag.current, width, EDGE_SELECTED.with_alpha(0.8));
+    }
+    if let Some(marquee) = &uv.marquee {
+        let (a, b) = (marquee.start.min(marquee.end), marquee.start.max(marquee.end));
+        glass.quad(a, b, 0.02, FOCUS.with_alpha(0.1));
+        for (p, q) in [
+            (a, Vec2::new(b.x, a.y)),
+            (Vec2::new(b.x, a.y), b),
+            (b, Vec2::new(a.x, b.y)),
+            (Vec2::new(a.x, b.y), a),
         ] {
-            lines.line(a + offset, b + offset, 0.004, width * 1.5, Color::srgb(0.32, 0.50, 0.59));
+            lines.line(p, q, 0.02, width * 1.2, FOCUS.with_alpha(0.9));
         }
     }
-    for drawing in [backdrop, faces, lines] {
+    for (drawing, blend) in [(backdrop, false), (grid, false), (fills, true), (lines, false), (glass, true)] {
+        if drawing.positions.is_empty() {
+            continue;
+        }
         let mesh = meshes.add(drawing.mesh());
+        let material = if blend { &cache.blend } else { &cache.flat };
         let entity = commands
             .spawn((
                 AtlasGeometry,
                 Mesh3d(mesh.clone()),
-                MeshMaterial3d(cache.flat.clone().unwrap()),
+                MeshMaterial3d(material.clone().unwrap()),
                 RenderLayers::layer(UV_LAYER),
                 Transform::IDENTITY,
                 Visibility::Visible,
@@ -270,6 +372,42 @@ pub(super) fn refresh(
             .id();
         cache.entities.push(entity);
         cache.meshes.push(mesh);
+    }
+}
+
+const TILE_DARK: Color = Color::srgb(0.052, 0.064, 0.086);
+const TILE_LIGHT: Color = Color::srgb(0.062, 0.076, 0.1);
+const GRID_MINOR: Color = Color::srgb(0.085, 0.104, 0.134);
+const GRID_MID: Color = Color::srgb(0.11, 0.135, 0.17);
+const GRID_MAJOR: Color = Color::srgb(0.15, 0.18, 0.225);
+const TILE_BORDER: Color = Color::srgb(0.36, 0.52, 0.6);
+const SELECTED: Color = Color::srgb(0.95, 0.72, 0.32);
+const SELECTED_OUTLINE: Color = Color::srgb(1., 0.88, 0.55);
+const SEAM: Color = Color::srgb(1., 0.42, 0.2);
+const EDGE_SELECTED: Color = Color::srgb(1., 0.93, 0.62);
+const OVERLAP: Color = Color::srgb(1., 0.3, 0.3);
+const EDGE_HOVER: Color = Color::srgb(0.78, 0.92, 1.);
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgba(), b.to_srgba());
+    Color::srgb(
+        a.red + (b.red - a.red) * t,
+        a.green + (b.green - a.green) * t,
+        a.blue + (b.blue - a.blue) * t,
+    )
+}
+
+fn dashed(drawing: &mut Drawing, a: Vec2, b: Vec2, width: f32, color: Color) {
+    let length = a.distance(b);
+    let dash = width * 6.;
+    if length <= 1e-9 || dash <= 0. {
+        return;
+    }
+    let count = ((length / dash) as usize).min(400);
+    for i in (0..count).step_by(2) {
+        let p = a.lerp(b, i as f32 / count as f32);
+        let q = a.lerp(b, (i + 1) as f32 / count as f32);
+        drawing.line(p, q, 0.012, width * 1.2, color);
     }
 }
 
@@ -359,6 +497,16 @@ pub(super) fn seams(
         for edge in &geometry.uv_seams {
             gizmos.line(world(edge.0), world(edge.1), Color::srgb(1., 0.62, 0.18));
         }
+    }
+    let vertices = geometry.positions.len();
+    for edge in uv.edges.iter().filter(|e| e.0 < vertices && e.1 < vertices).take(20_000) {
+        gizmos.line(world(edge.0), world(edge.1), EDGE_SELECTED);
+    }
+    if let Some(Hover::Edge(edge)) = uv.hover
+        && edge.0 < vertices
+        && edge.1 < vertices
+    {
+        gizmos.line(world(edge.0), world(edge.1), EDGE_HOVER);
     }
     if !uv.selected.is_empty() && uv.selected.len() < uv.atlas.count {
         let mut edges = BTreeSet::new();

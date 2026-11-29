@@ -1,12 +1,13 @@
 //! Lossless-container GLB updates: retain textures, materials, extras and untouched nodes.
 use super::Object;
 use crate::editor::model_mesh::SourcePart;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bevy::{gltf::gltf, prelude::*};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -14,6 +15,45 @@ use std::{
 mod paint_io;
 #[path = "model_glb_game.rs"]
 mod game_export;
+
+const EDIT_DATA_LIMIT: usize = 512 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditData {
+    version: u32,
+    game_digest: [u8; 32],
+    document: Value,
+    editor_buffer: String,
+    shared: Vec<game_export::BufferSpan>,
+}
+
+impl EditData {
+    fn restore_buffer(&self, game: &[u8]) -> Result<Vec<u8>, String> {
+        let invalid = || "Повреждён буфер .editdata".to_string();
+        let editor = STANDARD.decode(&self.editor_buffer).map_err(|error| error.to_string())?;
+        let mut output = Vec::new();
+        let mut editor_offset = 0usize;
+        for span in &self.shared {
+            let game_end = span.game_offset.checked_add(span.len).ok_or_else(invalid)?;
+            let shared = game.get(span.game_offset..game_end).ok_or_else(invalid)?;
+            let gap = span.editable_offset.checked_sub(output.len()).ok_or_else(invalid)?;
+            let end = editor_offset.checked_add(gap).ok_or_else(invalid)?;
+            let extra = editor.get(editor_offset..end).ok_or_else(invalid)?;
+            if span.editable_offset.saturating_add(shared.len()) > EDIT_DATA_LIMIT {
+                return Err(invalid());
+            }
+            output.extend_from_slice(extra);
+            output.extend_from_slice(shared);
+            editor_offset = end;
+        }
+        let remainder = &editor[editor_offset..];
+        if output.len().saturating_add(remainder.len()) > EDIT_DATA_LIMIT {
+            return Err(invalid());
+        }
+        output.extend_from_slice(remainder);
+        Ok(output)
+    }
+}
 
 const ID_COLORS: &str = "bevy_editor_id_colors";
 const SOURCE_PARTS: &str = "bevy_editor_source_parts";
@@ -148,6 +188,8 @@ pub(in crate::editor) struct Glb {
     bin: Arc<Vec<u8>>,
     extra: Arc<Vec<(u32, Vec<u8>)>>,
     expected: Arc<Vec<u8>>,
+    edit_revision: bevy_scene_format::Revision,
+    runtime_meshes: Option<Arc<Vec<Option<usize>>>>,
 }
 fn word(bytes: &[u8], offset: usize) -> Result<u32, String> {
     bytes
@@ -191,6 +233,8 @@ impl Glb {
             bin: Arc::default(),
             extra: Arc::default(),
             expected: Arc::default(),
+            edit_revision: bevy_scene_format::Revision::Missing,
+            runtime_meshes: None,
         };
         if !pngs.is_empty() {
             let bin = Arc::make_mut(&mut source.bin);
@@ -229,7 +273,46 @@ impl Glb {
             return Err("Правка геометрии поддерживает файлы GLB 2.0".into());
         }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        Self::parse(path.to_owned(), bytes)
+        let mut source = Self::parse(path.to_owned(), bytes)?;
+        let edit_path = path.with_extension("editdata");
+        let bytes = match bevy_scene_format::read_limited(&edit_path, EDIT_DATA_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(source),
+            Err(error) => return Err(format!("{}: {error}", edit_path.display())),
+        };
+        let data: EditData = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", edit_path.display()))?;
+        if data.version != 1 || data.game_digest != bevy_scene_format::content_digest(source.data()) {
+            return Err(format!("{} не соответствует текущему GLB", edit_path.display()));
+        }
+        // Compaction remaps mesh slots in the game file while node indices stay stable.
+        source.runtime_meshes = Some(Arc::new(source.json["nodes"].as_array().into_iter()
+            .flatten()
+            .map(|node| node["mesh"].as_u64().and_then(|index| usize::try_from(index).ok()))
+            .collect()));
+        source.bin = Arc::new(data.restore_buffer(&source.bin)?);
+        source.json = data.document;
+        source.edit_revision = bevy_scene_format::Revision::of(&bytes);
+        Ok(source)
+    }
+
+    pub(in crate::editor) fn runtime_mesh_index(&self, node: usize, editable_mesh: usize) -> Option<usize> {
+        match &self.runtime_meshes {
+            Some(meshes) => meshes.get(node).copied().flatten(),
+            None => Some(editable_mesh),
+        }
+    }
+
+    pub(in crate::editor) fn needs_editdata(&self) -> bool {
+        self.edit_revision == bevy_scene_format::Revision::Missing
+    }
+
+    pub(in crate::editor) fn editable_data(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        if self.needs_editdata() {
+            return Ok(std::borrow::Cow::Borrowed(self.data()));
+        }
+        serialize_glb(&self.json, self.bin.as_ref().clone(), &self.extra)
+            .map(std::borrow::Cow::Owned)
     }
     fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self, String> {
         if bytes.len() > 512 * 1024 * 1024 {
@@ -286,6 +369,8 @@ impl Glb {
             bin: Arc::new(bin.unwrap_or_default()),
             extra: Arc::new(extra),
             expected: Arc::new(bytes),
+            edit_revision: bevy_scene_format::Revision::Missing,
+            runtime_meshes: None,
         })
     }
     #[cfg(test)]
@@ -302,15 +387,18 @@ impl Glb {
         self.encode_model(objects, original, cage_edits, false)
     }
 
+    #[cfg(test)]
     pub(in crate::editor) fn game_export_to(&self, folder: &Path) -> Result<Vec<u8>, String> {
         self.check_game_export_folder(folder)?;
         self.game_export_bytes()
     }
 
-    pub(in crate::editor) fn game_export_bytes(&self) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    fn game_export_bytes(&self) -> Result<Vec<u8>, String> {
         self.serialize_game(self.json.clone(), &self.bin)
     }
 
+    #[cfg(test)]
     pub(super) fn game_export_saved_to(&self, folder: &Path) -> Result<Vec<u8>, String> {
         // After a save, expected is the published GLB; json and bin still describe
         // the document's original geometry and material slots.
@@ -318,6 +406,7 @@ impl Glb {
         published.game_export_to(folder)
     }
 
+    #[cfg(test)]
     pub(super) fn encode_game(
         &self,
         objects: &[Object],
@@ -328,6 +417,7 @@ impl Glb {
         self.encode_model(objects, original, None, true)
     }
 
+    #[cfg(test)]
     fn check_game_export_folder(&self, folder: &Path) -> Result<(), String> {
         let external = ["buffers", "images"].into_iter().any(|key| {
             self.json[key].as_array().into_iter().flatten().any(|item| {
@@ -346,15 +436,23 @@ impl Glb {
         Ok(())
     }
 
-    fn serialize_game(&self, mut root: Value, bin: &[u8]) -> Result<Vec<u8>, String> {
-        if self.extra.is_empty() {
-            let bin = game_export::compact(&mut root, bin)?;
-            serialize_glb(&root, bin, &self.extra)
+    fn serialize_game(&self, root: Value, bin: &[u8]) -> Result<Vec<u8>, String> {
+        self.game_files(root, bin).map(|(game, _)| game)
+    }
+
+    fn game_files(
+        &self,
+        mut root: Value,
+        bin: &[u8],
+    ) -> Result<(Vec<u8>, Vec<game_export::BufferSpan>), String> {
+        let (bin, spans) = if self.extra.is_empty() {
+            game_export::compact_with_spans(&mut root, bin)?
         } else {
             // Opaque chunks can reference the original offsets and table indices.
             game_export::strip_editor_extras(&mut root);
-            serialize_glb(&root, bin.to_vec(), &self.extra)
-        }
+            (bin.to_vec(), game_export::BufferSpan::whole(bin))
+        };
+        Ok((serialize_glb(&root, bin, &self.extra)?, spans))
     }
 
     fn encode_model(
@@ -460,7 +558,7 @@ impl Glb {
             let uses_trs = matrix_difference(transform.to_matrix(), local) < 0.0001;
             let update_transform = !game || object.source_node.is_none()
                 || matrix_difference(local, node_matrix(&self.json["nodes"][node])?) >= 0.0001;
-            if game && update_transform && !uses_trs && targets_node(&root, node) {
+            if update_transform && !uses_trs && targets_node(&root, node) {
                 return Err("Преобразование анимированного узла нельзя сохранить без потери анимации".into());
             }
             let protected = game && deformed_mesh(&root, node);
@@ -601,36 +699,100 @@ impl Glb {
         original: &[Object],
         cage_edits: Option<&crate::editor::model_cage_data::Edits>,
     ) -> Result<(), String> {
-        if fs::read(&self.path).map_err(|e| e.to_string())? != *self.expected {
+        use bevy_scene_format::{Revision, atomic_write};
+
+        let expected = Revision::of(self.data());
+        if Revision::read(&self.path).map_err(|error| error.to_string())? != expected {
             return Err("GLB изменён другой программой. Сохранение отменено; ваши правки остались в памяти.".into());
         }
-        let bytes = self.encode_with_cage(objects, original, cage_edits)?;
-        let parent = self.path.parent().ok_or("У файла нет родительской папки")?;
-        let path = parent.join(format!(
+        let (game, edit_data) = self.save_files(objects, original, cage_edits)?;
+        let edit_path = self.path.with_extension("editdata");
+        let previous = match bevy_scene_format::read_limited(&edit_path, EDIT_DATA_LIMIT) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        let edit_revision = atomic_write(&edit_path, &edit_data, self.edit_revision)
+            .map_err(|error| format!("Не удалось записать .editdata: {error}"))?;
+        if let Err(error) = atomic_write(&self.path, &game, expected)
+            && !Revision::read(&self.path).is_ok_and(|revision| revision == Revision::of(&game))
+        {
+            let restored = match previous {
+                Some(bytes) => atomic_write(&edit_path, &bytes, edit_revision).map(|_| ()),
+                None => fs::remove_file(&edit_path),
+            };
+            return match restored {
+                Ok(()) => Err(error.to_string()),
+                Err(rollback) => Err(format!("{error} · Не удалось восстановить .editdata: {rollback}")),
+            };
+        }
+        self.expected = Arc::new(game);
+        self.edit_revision = edit_revision;
+        Ok(())
+    }
+
+    pub(in crate::editor) fn save_files(
+        &self,
+        objects: &[Object],
+        original: &[Object],
+        cage_edits: Option<&crate::editor::model_cage_data::Edits>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let editable = self.encode_with_cage(objects, original, cage_edits)?;
+        Self::split_editable(&self.path, editable)
+    }
+
+    pub(in crate::editor) fn split_editable(path: &Path, editable: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let source = Self::parse(path.to_owned(), editable)?;
+        let (game, shared) = source.game_files(source.json.clone(), &source.bin)?;
+        // Store only bytes removed from the game file, such as paint layers.
+        let mut editor_buffer = Vec::new();
+        let mut offset = 0;
+        for span in &shared {
+            editor_buffer.extend_from_slice(&source.bin[offset..span.editable_offset]);
+            offset = span.editable_offset + span.len;
+        }
+        editor_buffer.extend_from_slice(&source.bin[offset..]);
+        let edit_data = serde_json::to_vec(&EditData {
+            version: 1,
+            game_digest: bevy_scene_format::content_digest(&game),
+            document: source.json,
+            editor_buffer: STANDARD.encode(editor_buffer),
+            shared,
+        }).map_err(|error| error.to_string())?;
+        if edit_data.len() > EDIT_DATA_LIMIT {
+            return Err("Данные редактирования превышают 512 МБ".into());
+        }
+        Ok((game, edit_data))
+    }
+
+    pub(in crate::editor) fn publish_new(destination: &Path, game: &[u8], edit_data: &[u8]) -> io::Result<()> {
+        let edit_path = destination.with_extension("editdata");
+        Self::publish(&edit_path, edit_data)?;
+        if let Err(error) = Self::publish(destination, game) {
+            if let Err(rollback) = fs::remove_file(edit_path) {
+                return Err(io::Error::other(format!("{error} · Не удалось удалить .editdata: {rollback}")));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn publish(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+        let staged = destination.with_file_name(format!(
             ".bevy-editor-model-{}.tmp",
             bevy::asset::uuid::Uuid::new_v4()
         ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| e.to_string())?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            drop(file);
-            if fs::read(&self.path).map_err(|e| e.to_string())? != *self.expected {
-                return Err("Файл изменился во время сохранения".into());
-            }
-            fs::rename(&path, &self.path).map_err(|e| e.to_string())
-        })();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        let written = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        let result = written.and_then(|_| crate::editor::file_moves::move_no_replace(&staged, destination));
         if result.is_err() {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(staged);
         }
-        result?;
-        self.expected = Arc::new(bytes);
-        Ok(())
+        result
     }
 }
 

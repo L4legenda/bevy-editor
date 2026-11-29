@@ -4,7 +4,7 @@ use crate::editor::{
     model_document::{MaterialSlot, Object, glb::Glb},
     model_primitives::{Parameters, Primitive},
 };
-use std::{fs::OpenOptions, io::Write, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 const WIDTH: f32 = 216.0;
 const HEIGHT: f32 = 8.0 * 32.0 + 7.0 * 3.0 + 14.0;
@@ -442,19 +442,14 @@ pub(super) fn create(
         let bytes = Glb::new_asset(std::slice::from_ref(&object))?;
         let name = format!("{name}.glb");
         let destination = directory.join(&name);
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&destination);
-            return Err(error.to_string());
+        if destination.exists() || destination.with_extension("editdata").exists() {
+            continue;
+        }
+        let (game, edit_data) = Glb::split_editable(&destination, bytes)?;
+        match Glb::publish_new(&destination, &game, &edit_data) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
         }
         return Ok(parent.join(name));
     }

@@ -233,7 +233,7 @@ impl Summary {
 
 pub(super) fn convert(source: &Path, target: &Path) -> io::Result<(PathBuf, ImportDetails)> {
     let (name, bytes, report) = prepare_conversion(source)?;
-    Ok((publish_project(target, &name, "SPP", &bytes)?, report))
+    Ok((publish_project(target, &name, "SPP", bytes)?, report))
 }
 
 pub(super) fn prepare_conversion(source: &Path) -> io::Result<(String, Vec<u8>, ImportDetails)> {
@@ -263,17 +263,17 @@ pub(super) fn project_name(source: &Path) -> String {
     if name.is_empty() { "Painter" } else { name }.to_owned()
 }
 
-pub(super) fn publish_project(target: &Path, name: &str, format: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    use bevy_scene_format::{Revision, atomic_write};
+pub(super) fn publish_project(target: &Path, name: &str, format: &str, bytes: Vec<u8>) -> io::Result<PathBuf> {
+    let (game, edit_data) = Glb::split_editable(target, bytes).map_err(io::Error::other)?;
     for number in 1.. {
         let file = project_output_name(name, format, number);
         let path = target.join(&file);
         if path.exists() {
             continue;
         }
-        match atomic_write(&path, bytes, Revision::Missing) {
-            Ok(_) => return Ok(PathBuf::from(file)),
-            Err(_) if path.exists() => continue,
+        match Glb::publish_new(&path, &game, &edit_data) {
+            Ok(()) => return Ok(PathBuf::from(file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }

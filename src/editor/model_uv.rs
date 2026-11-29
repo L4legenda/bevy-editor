@@ -39,10 +39,21 @@ pub(in crate::editor) enum UvAction {
     SelectAll,
     Deselect,
     Rotate,
+    RotateBack,
+    FlipU,
+    FlipV,
+    FitTile,
+    Snap,
+    SelectMode(SelectMode),
+    SelectLoop,
+    MarkSeam,
+    ClearSeam,
     ScaleUp,
     ScaleDown,
     Resolution,
     Padding,
+    ZoomIn,
+    ZoomOut,
     Quality(usize),
     DetectUdim,
 }
@@ -150,6 +161,34 @@ struct Proposal {
     result: Proposed,
     settings: (u32, u32),
 }
+/// What a click on the UV map or the model picks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::editor) enum SelectMode {
+    #[default]
+    Islands,
+    Edges,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Gesture {
+    #[default]
+    Move,
+    Rotate,
+    Scale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    Island(usize),
+    Edge(Edge),
+}
+
+struct BoxSelect {
+    start: Vec2,
+    end: Vec2,
+    additive: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Tool {
     #[default]
@@ -166,6 +205,12 @@ struct Drag {
     selected: BTreeSet<usize>,
     changed: bool,
     tile_delta: Option<Vec2>,
+    gesture: Gesture,
+    pivot: Vec2,
+    /// Started from G/R/S: follows the cursor until a click or Enter confirms it.
+    modal: bool,
+    value: f32,
+    current: Vec2,
 }
 
 #[derive(Resource)]
@@ -176,6 +221,15 @@ pub(in crate::editor) struct UvState {
     layout_settings: Option<(u32, u32)>,
     masks: BTreeMap<(PathBuf, usize), FaceMask>,
     tool: Tool,
+    select_mode: SelectMode,
+    edges: BTreeSet<Edge>,
+    hover: Option<Hover>,
+    cursor: Option<Vec2>,
+    model_cursor: Option<Vec2>,
+    marquee: Option<BoxSelect>,
+    last_click: Option<(f64, Edge)>,
+    snap: bool,
+    view_revision: u64,
     overlay_revision: u64,
     brush_at: Option<Vec2>,
     heatmap: bool,
@@ -216,6 +270,15 @@ impl Default for UvState {
             layout_settings: None,
             masks: default(),
             tool: Tool::Select,
+            select_mode: SelectMode::Islands,
+            edges: default(),
+            hover: None,
+            cursor: None,
+            model_cursor: None,
+            marquee: None,
+            last_click: None,
+            snap: false,
+            view_revision: 0,
             overlay_revision: 0,
             brush_at: None,
             heatmap: false,
@@ -373,8 +436,18 @@ impl UvState {
             UvAction::Resolution | UvAction::Padding | UvAction::Quality(_) => {
                 surface && self.job.is_none()
             }
-            UvAction::Rotate | UvAction::ScaleUp | UvAction::ScaleDown => {
-                free && !self.selected.is_empty() && !self.comparing
+            UvAction::Rotate
+            | UvAction::RotateBack
+            | UvAction::FlipU
+            | UvAction::FlipV
+            | UvAction::FitTile
+            | UvAction::ScaleUp
+            | UvAction::ScaleDown => free && !self.selected.is_empty() && !self.comparing,
+            UvAction::MarkSeam | UvAction::ClearSeam | UvAction::SelectLoop => {
+                free && !self.edges.is_empty() && !self.comparing
+            }
+            UvAction::SelectMode(_) | UvAction::Snap | UvAction::ZoomIn | UvAction::ZoomOut => {
+                surface
             }
             _ => surface,
         }
@@ -388,6 +461,8 @@ impl UvState {
             UvAction::Seams => self.seams,
             UvAction::Compare => self.comparing,
             UvAction::Quality(q) => q == self.quality,
+            UvAction::SelectMode(mode) => mode == self.select_mode,
+            UvAction::Snap => self.snap,
             _ => false,
         }
     }
@@ -405,14 +480,20 @@ impl UvState {
             self.view_object = Some((index, object.id));
             self.brush_at = None;
             self.selected.clear();
+            self.edges.clear();
+            self.hover = None;
             self.fit(Some(object));
         }
         let geometry = self.display_geometry(index, object);
-        self.atlas = topology::Atlas::with_offsets(&geometry, |slot| object.uv_offset(slot));
+        self.atlas = topology::Atlas::with_cuts(&geometry, |slot| object.uv_offset(slot));
         if self.heatmap {
             self.atlas.measure_stretch(&geometry);
         }
+        self.atlas.find_overlaps(&geometry, 256);
         self.selected.retain(|i| *i < self.atlas.count);
+        let vertices = geometry.positions.len();
+        self.edges.retain(|e| e.0 < vertices && e.1 < vertices);
+        self.hover = None;
         self.stamp = Some(stamp);
     }
     fn fit(&mut self, object: Option<&Object>) {
@@ -431,7 +512,40 @@ impl UvState {
     }
 
     fn transform(&mut self, index: usize, state: &mut State, angle: f32, scale: f32) {
-        if self.comparing || self.job.is_some() || self.proposal.is_some() {
+        self.edit_islands(index, state, |atlas, geometry, selected| {
+            atlas.transform(geometry, selected, Vec2::ZERO, angle, scale)
+        });
+    }
+
+    /// Scale the selection uniformly into the UV tile it sits in, keeping a small margin.
+    fn fit_tile(&mut self, index: usize, state: &mut State) {
+        self.edit_islands(index, state, |atlas, geometry, selected| {
+            let Some(bounds) = atlas.bounds(geometry, selected) else {
+                return;
+            };
+            let extent = bounds.size().max_element();
+            if extent <= 1e-9 {
+                return;
+            }
+            let tile = bounds.center().floor();
+            let scale = 0.96 / extent;
+            atlas.transform(
+                geometry,
+                selected,
+                tile + Vec2::splat(0.5) - bounds.center(),
+                0.,
+                scale,
+            );
+        });
+    }
+
+    fn edit_islands(
+        &mut self,
+        index: usize,
+        state: &mut State,
+        edit: impl FnOnce(&topology::Atlas, &mut document::MeshData, &BTreeSet<usize>),
+    ) {
+        if self.comparing || self.job.is_some() || self.proposal.is_some() || self.drag.is_some() {
             return;
         }
         let Some(doc) = state.documents.get_mut(&index) else {
@@ -440,13 +554,7 @@ impl UvState {
         let before = doc.snapshot();
         if let Some(object) = doc.active_mut() {
             let mut geometry = object.geometry.clone();
-            self.atlas.transform(
-                &mut geometry,
-                &self.selected,
-                Vec2::ZERO,
-                angle,
-                scale,
-            );
+            edit(&self.atlas, &mut geometry, &self.selected);
             if !object.preserves_udim_assignment(&geometry) {
                 self.error = "Остров выходит за границы своего тайла UDIM".into();
                 return;
@@ -456,6 +564,63 @@ impl UvState {
         self.error.clear();
         doc.checkpoint(before);
         self.reveal = 1.;
+    }
+}
+
+impl UvState {
+    fn has_selection(&self) -> bool {
+        match self.select_mode {
+            SelectMode::Islands => !self.selected.is_empty(),
+            SelectMode::Edges => !self.edges.is_empty(),
+        }
+    }
+
+    /// Mark (or clear) the selected edges as UV seams. Marked seams split islands
+    /// in the editor right away; the next unwrap or pack cuts the surface there.
+    fn mark_seams(&mut self, index: usize, state: &mut State, mark: bool) {
+        if self.comparing || self.job.is_some() || self.proposal.is_some() || self.drag.is_some() {
+            return;
+        }
+        let Some(doc) = state.documents.get_mut(&index) else {
+            return;
+        };
+        let before = doc.snapshot();
+        let islands = self.atlas.count;
+        let Some(object) = doc.active_mut() else {
+            return;
+        };
+        let known = object.geometry.edges();
+        let edges: Vec<_> = self.edges.iter().copied().filter(|e| known.contains_key(e)).collect();
+        if mark {
+            object.geometry.uv_seams.extend(edges.iter().copied());
+            object.geometry.prune_uv_seams();
+        } else {
+            object.geometry.uv_seams.retain(|e| !self.edges.contains(e));
+        }
+        let after = topology::Atlas::with_cuts(&object.geometry, |slot| object.uv_offset(slot)).count;
+        doc.checkpoint(before);
+        self.error.clear();
+        self.selected.clear();
+        self.reveal = 1.;
+        self.status = match (mark, after.cmp(&islands)) {
+            (true, std::cmp::Ordering::Greater) => format!(
+                "Разрез по {} рёбрам · островов: {islands} → {after}. Перетащите часть или нажмите «Уплотнить»",
+                edges.len()
+            ),
+            (true, _) => format!(
+                "Шов отмечен на {} рёбрах · замкните разрез, чтобы отделить остров",
+                edges.len()
+            ),
+            (false, _) => format!("Шов снят с {} рёбер", edges.len()),
+        };
+    }
+
+    fn select_loop(&mut self, index: usize, state: &State) {
+        let Some(object) = state.documents.get(&index).and_then(Document::active) else {
+            return;
+        };
+        self.edges = object.geometry.edge_loops(&self.edges);
+        self.view_revision += 1;
     }
 }
 
@@ -518,6 +683,7 @@ fn actions(
             continue;
         }
         uv.error.clear();
+        uv.view_revision += 1;
         match action {
             UvAction::Unwrap | UvAction::Preview | UvAction::Pack => {
                 state.clear_gesture(Some(index), false);
@@ -574,9 +740,41 @@ fn actions(
                 uv.selected.clear();
                 state.rendered = None;
             }
-            UvAction::SelectAll => uv.selected = (0..uv.atlas.count).collect(),
-            UvAction::Deselect => uv.selected.clear(),
+            UvAction::SelectAll => {
+                if uv.select_mode == SelectMode::Edges {
+                    if let Some(object) = state.documents.get(&index).and_then(Document::active) {
+                        uv.edges = object.geometry.edges().into_keys().collect();
+                    }
+                } else {
+                    uv.selected = (0..uv.atlas.count).collect();
+                }
+            }
+            UvAction::Deselect => {
+                uv.selected.clear();
+                uv.edges.clear();
+            }
             UvAction::Rotate => uv.transform(index, &mut state, std::f32::consts::FRAC_PI_2, 1.),
+            UvAction::RotateBack => {
+                uv.transform(index, &mut state, -std::f32::consts::FRAC_PI_2, 1.)
+            }
+            UvAction::FlipU | UvAction::FlipV => {
+                let axis = usize::from(action == UvAction::FlipV);
+                uv.edit_islands(index, &mut state, |atlas, geometry, selected| {
+                    atlas.flip(geometry, selected, axis)
+                });
+            }
+            UvAction::FitTile => uv.fit_tile(index, &mut state),
+            UvAction::Snap => uv.snap = !uv.snap,
+            UvAction::ZoomIn => uv.zoom = (uv.zoom * 1.25).min(40.),
+            UvAction::ZoomOut => uv.zoom = (uv.zoom / 1.25).max(0.01),
+            UvAction::SelectMode(mode) => {
+                uv.select_mode = mode;
+                uv.hover = None;
+                uv.tool = Tool::Select;
+            }
+            UvAction::SelectLoop => uv.select_loop(index, &state),
+            UvAction::MarkSeam => uv.mark_seams(index, &mut state, true),
+            UvAction::ClearSeam => uv.mark_seams(index, &mut state, false),
             UvAction::ScaleUp => uv.transform(index, &mut state, 0., 1.1),
             UvAction::ScaleDown => uv.transform(index, &mut state, 0., 1. / 1.1),
             UvAction::Resolution => {
