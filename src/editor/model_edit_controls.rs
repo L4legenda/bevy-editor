@@ -511,6 +511,28 @@ pub(in crate::editor::ui::model_viewer) fn setup(
     {
         control(&mut commands, primitives, font, label, EditAction::Add(i));
     }
+    let sides = inspector::section(
+        &mut commands,
+        panel,
+        font,
+        "Стороны граней",
+        "стороны граней отсечение cull backface",
+        true,
+    )
+    .body;
+    let side_choices = node(
+        &mut commands,
+        sides,
+        Node { flex_wrap: FlexWrap::Wrap, row_gap: px(3), ..row(3.0) },
+    );
+    for (label, setting, hint) in [
+        ("Авто", FaceSides::Auto, "В объектном режиме видна лицевая сторона. При редактировании видны обе стороны."),
+        ("Лицевые", FaceSides::Front, "Скрыть обратные стороны граней."),
+        ("Обе", FaceSides::Both, "Показывать лицевую и обратную стороны граней."),
+    ] {
+        let button = control(&mut commands, side_choices, font, label, EditAction::FaceSides(setting));
+        control_hints::attach(&mut commands, button, hint);
+    }
     let settings_panel = inspector::section(
         &mut commands,
         panel,

@@ -40,6 +40,14 @@ pub(super) mod wireframe;
 #[path = "model_xray.rs"]
 pub(super) mod xray;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::editor) enum FaceSides {
+    #[default]
+    Auto,
+    Front,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::editor) enum EditAction {
     Menu,
@@ -73,6 +81,7 @@ pub(in crate::editor) enum EditAction {
     Undo,
     Redo,
     Xray,
+    FaceSides(FaceSides),
     Wireframe,
     Local,
     Snap,
@@ -164,6 +173,7 @@ pub(in crate::editor) struct State {
     pub tool: Tool,
     pub(super) extrude_tool: bool,
     pub xray: bool,
+    face_sides: FaceSides,
     pub local: bool,
     pub snap: bool,
     snap_target: SnapTarget,
@@ -202,6 +212,7 @@ impl Default for State {
             tool: Tool::Universal,
             extrude_tool: false,
             xray: false,
+            face_sides: FaceSides::Auto,
             local: false,
             snap: false,
             snap_target: SnapTarget::Step,
@@ -338,6 +349,7 @@ impl State {
                 .is_some_and(input::Gesture::is_loop_cutting),
             EditAction::SelectObject(id) => doc.is_some_and(|d| d.selected.contains(&id)),
             EditAction::Xray => self.xray,
+            EditAction::FaceSides(sides) => self.face_sides == sides,
             EditAction::Wireframe => doc.is_some_and(|d| d.paint_uv.show_wire_3d),
             EditAction::Local => self.local,
             EditAction::Snap => self.snap,
@@ -1235,6 +1247,7 @@ pub(super) fn process_actions(
                 state.clear_gesture(Some(index), true);
             }
             EditAction::Xray => state.xray = !state.xray,
+            EditAction::FaceSides(sides) => state.face_sides = sides,
             EditAction::Wireframe => {
                 if let Some(doc) = state.documents.get_mut(&index)
                     && doc.mode == Mode::Paint && doc.can_store_paint_preview()

@@ -1738,6 +1738,47 @@ fn gpu_model_xray_reveals_hidden_faces_without_changing_materials() {
 }
 
 #[test]
+#[ignore = "requires GPU; verifies model preview surface materials"]
+fn gpu_model_preview_uses_inspector_face_sides_in_material_and_rendered_modes() {
+    let project = EditorProject::load(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy/project.json"),
+    )
+    .unwrap();
+    let (mut app, _, _) = fixture_project(project);
+    app.world_mut().write_message(Action::ViewModel(0));
+    model_ready(&mut app, 0);
+    for mode in [shading::Mode::Material, shading::Mode::Rendered] {
+        app.world_mut().write_message(Action::ModelView(ModelViewAction::Shading(
+            shading::ShadingAction::Set(mode),
+        )));
+        for (editing, setting, both) in [
+            (Mode::Object, FaceSides::Auto, false),
+            (Mode::Edit, FaceSides::Auto, true),
+            (Mode::Edit, FaceSides::Front, false),
+            (Mode::Object, FaceSides::Both, true),
+        ] {
+            send(&mut app, EditAction::Mode(editing));
+            send(&mut app, EditAction::FaceSides(setting));
+            let world = app.world_mut();
+            let mut surfaces = world.query::<(&xray::SourceMaterial, &MeshMaterial3d<StandardMaterial>)>();
+            assert!(surfaces.iter(world).count() > 0);
+            let assets = world.resource::<Assets<StandardMaterial>>();
+            for (source, displayed) in surfaces.iter(world) {
+                let source = assets.get(&source.0).unwrap();
+                let preview = assets.get(&displayed.0).unwrap();
+                assert!(source.cull_mode.is_some());
+                assert!(!source.double_sided);
+                assert_eq!(preview.cull_mode.is_none(), both);
+                assert_eq!(preview.double_sided, both);
+                assert_eq!(preview.base_color, source.base_color);
+                assert_eq!(preview.alpha_mode, source.alpha_mode);
+                assert_eq!(preview.unlit, source.unlit || mode == shading::Mode::Material);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires GPU; verifies the seven model component selection states"]
 fn gpu_model_selection_feedback_identifies_faces_edges_and_vertices() {
     use crate::editor::model_mesh::ComponentHit;

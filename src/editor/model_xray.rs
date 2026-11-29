@@ -3,6 +3,7 @@ use super::super::paint::{PaintState, bake, engine::Runtime, sets::SetPart};
 use super::super::shading::{Mode, Shading};
 use super::*;
 use bevy::asset::AssetId;
+use bevy::render::render_resource::Face;
 
 #[derive(Component)]
 pub(in crate::editor) struct SourceMaterial(pub Handle<StandardMaterial>);
@@ -11,7 +12,7 @@ pub(in crate::editor) struct SourceMaterial(pub Handle<StandardMaterial>);
 pub(in crate::editor) struct Materials {
     channels: HashMap<AssetId<Image>, Handle<StandardMaterial>>,
     bake_map: bake::view3d::Overlay,
-    variants: HashMap<(AssetId<StandardMaterial>, bool, bool, bool), Handle<StandardMaterial>>,
+    variants: HashMap<(AssetId<StandardMaterial>, bool, bool, Option<bool>), Handle<StandardMaterial>>,
     solid: Option<Handle<StandardMaterial>>,
 }
 
@@ -42,8 +43,15 @@ pub(in crate::editor::ui::model_viewer) fn sync(
     let mut used = std::collections::HashSet::new();
     let mut shown_channels = std::collections::HashSet::new();
     let editing_mode = state.mode(editor.viewing_model);
-    // Newly extruded strips are open surfaces and must be visible from both sides.
-    let mesh_editing = editing_mode == crate::editor::model_document::Mode::Edit;
+    let modeling = matches!(
+        editing_mode,
+        crate::editor::model_document::Mode::Object | crate::editor::model_document::Mode::Edit
+    );
+    let preview_sides = modeling.then(|| match state.face_sides {
+        FaceSides::Auto => editing_mode == crate::editor::model_document::Mode::Edit,
+        FaceSides::Front => false,
+        FaceSides::Both => true,
+    });
     let (mode, _) = shading.viewport(editing_mode);
     let paint_model = editor
         .viewing_model
@@ -116,8 +124,6 @@ pub(in crate::editor::ui::model_viewer) fn sync(
                     materials.add(StandardMaterial {
                         base_color: Color::srgb(0.62, 0.63, 0.66),
                         perceptual_roughness: 0.82,
-                        double_sided: true,
-                        cull_mode: None,
                         ..default()
                     })
                 })
@@ -130,10 +136,13 @@ pub(in crate::editor::ui::model_viewer) fn sync(
                 .clone()
         };
         let unlit = mode == Mode::Material;
-        let two_sided = !state.xray && mesh_editing && materials.get(&source)
-            .is_some_and(|material| material.cull_mode.is_some() || !material.double_sided);
-        let handle = if unlit || state.xray || two_sided {
-            let key = (source.id(), unlit, state.xray, two_sided);
+        let sides = preview_sides.filter(|&both| {
+            !state.xray && materials.get(&source).is_some_and(|material| {
+                material.double_sided != both || material.cull_mode != (!both).then_some(Face::Back)
+            })
+        });
+        let handle = if unlit || state.xray || sides.is_some() {
+            let key = (source.id(), unlit, state.xray, sides);
             used.insert(key);
             if !cache.variants.contains_key(&key) {
                 let Some(mut material) = materials.get(&source).cloned() else {
@@ -146,9 +155,9 @@ pub(in crate::editor::ui::model_viewer) fn sync(
                         .with_alpha(material.base_color.alpha() * 0.22);
                     material.alpha_mode = AlphaMode::Blend;
                 }
-                if two_sided || state.xray {
-                    material.double_sided = true;
-                    material.cull_mode = None;
+                if let Some(both) = if state.xray { Some(true) } else { sides } {
+                    material.double_sided = both;
+                    material.cull_mode = (!both).then_some(Face::Back);
                 }
                 cache.variants.insert(key, materials.add(material));
             }
