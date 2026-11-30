@@ -89,6 +89,7 @@ impl<'a> Surface<'a> {
                 id_color: a.id_color.zip(b.id_color).zip(c.id_color)
                     .map(|((a, b), c)| a * u + b * v + c * w),
                 source_part: super::common_source_part([a, b, c].into_iter()).cloned(),
+                skin: super::SkinWeights::blend([(a.skin.as_ref(), u), (b.skin.as_ref(), v), (c.skin.as_ref(), w)]),
                 source_normal,
             },
         ))

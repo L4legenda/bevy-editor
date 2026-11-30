@@ -17,6 +17,8 @@ use std::{
 
 #[path = "model_glb.rs"]
 pub(super) mod glb;
+#[path = "model_armature.rs"]
+pub(super) mod armature;
 #[path = "model_udim.rs"]
 pub(super) mod udim;
 #[path = "model_paint_mesh_replacement.rs"]
@@ -164,6 +166,8 @@ pub(super) struct Snapshot {
     pub active: Option<usize>,
     pub selected: BTreeSet<usize>,
     pub selection: Selection,
+    pub armature: Arc<armature::Armature>,
+    pub bones: armature::Selection,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::editor) enum Mode {
@@ -172,6 +176,8 @@ pub(in crate::editor) enum Mode {
     Edit,
     Uv,
     Paint,
+    /// Skeleton editing, like Blender's armature Edit Mode.
+    Armature,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,6 +342,11 @@ pub(super) struct Document {
     pub active: Option<usize>,
     pub selected: BTreeSet<usize>,
     pub selection: Selection,
+    pub armature: Arc<armature::Armature>,
+    pub saved_armature: Arc<armature::Armature>,
+    pub bones: armature::Selection,
+    /// X-axis mirror for bone editing (names with .L/.R).
+    pub bone_mirror: bool,
     pub mode: Mode,
     pub pivot_mode: Pivot,
     pub undo: Vec<Snapshot>,
@@ -366,6 +377,7 @@ impl Document {
         let paint_preview = PaintPreview::read(&source.json);
         let paint_uv = PaintUv::read(&source.json);
         let paint_post = read_paint_post(&source.json);
+        let armature = Arc::new(armature::Armature::read(&source.json));
         let cage_edits = Arc::new(objects.iter().filter_map(|object| {
             let node = source.json["nodes"].get(object.source_node?)?;
             super::model_cage_data::read(node, object).map(|edit| (object.id, edit))
@@ -390,6 +402,10 @@ impl Document {
             active,
             selected,
             selection: Selection::default(),
+            saved_armature: armature.clone(),
+            armature,
+            bones: armature::Selection::default(),
+            bone_mirror: false,
             mode: Mode::Object,
             pivot_mode: Pivot::Median,
             undo: Vec::new(),
@@ -429,6 +445,11 @@ impl Document {
                 .map_or(crate::editor::viewport::EDITOR_FOV, |saved| saved.fov))
             || (!Arc::ptr_eq(&self.cage_edits, &self.saved_cage_edits)
                 && self.cage_edits != self.saved_cage_edits)
+            || self.armature_dirty()
+    }
+
+    pub(super) fn armature_dirty(&self) -> bool {
+        !Arc::ptr_eq(&self.armature, &self.saved_armature) && self.armature != self.saved_armature
     }
 
     pub(super) fn preview_shader_dirty(&self) -> bool {
@@ -465,6 +486,19 @@ impl Document {
         }
         if let Some(camera) = self.model_camera.filter(|camera| camera.valid()) {
             source.json["extras"][MODEL_CAMERA_EXTRA] = serde_json::json!(camera);
+        }
+        if self.can_store_paint_preview() && self.armature_dirty() {
+            if self.armature.is_empty() {
+                if let Some(extras) = source.json["extras"].as_object_mut() {
+                    extras.remove(armature::EXTRA);
+                }
+                // An imported skin would otherwise reappear on reopening.
+                if armature::Armature::read(&source.json) != *self.armature {
+                    source.json["extras"][armature::EXTRA] = self.armature.to_json();
+                }
+            } else {
+                source.json["extras"][armature::EXTRA] = self.armature.to_json();
+            }
         }
         source
     }
@@ -534,6 +568,8 @@ impl Document {
             active: self.active,
             selected: self.selected.clone(),
             selection: self.selection.clone(),
+            armature: self.armature.clone(),
+            bones: self.bones.clone(),
         }
     }
     pub fn restore(&mut self, state: Snapshot) {
@@ -547,6 +583,8 @@ impl Document {
         self.active = state.active;
         self.selected = state.selected;
         self.selection = state.selection;
+        self.armature = state.armature;
+        self.bones = state.bones;
         self.revision += 1;
         self.ui_revision += 1;
     }
@@ -555,6 +593,7 @@ impl Document {
             && before.bake_settings == self.bake_settings
             && (Arc::ptr_eq(&before.cage_edits, &self.cage_edits)
                 || before.cage_edits == self.cage_edits)
+            && (Arc::ptr_eq(&before.armature, &self.armature) || before.armature == self.armature)
         {
             return;
         }
@@ -680,6 +719,9 @@ impl Document {
             .active()
             .filter(|o| !o.hidden)
             .map(|o| o.transform.translation);
+        if self.mode == Mode::Armature {
+            return Self::pivot_from_points(mode, None, self.armature.selected_positions(&self.bones));
+        }
         if self.mode == Mode::Edit {
             let o = self.active().filter(|o| !o.hidden)?;
             let selected = self.selection.selected_vertices(&o.geometry);
@@ -735,6 +777,7 @@ impl Document {
             }
             o.geometry.validate()?;
         }
+        self.armature.validate()?;
         if count > 250_000 {
             return Err(
                 "Для интерактивного редактирования поддерживается до 250 000 вершин".into(),
@@ -744,7 +787,10 @@ impl Document {
     }
     pub fn transform(&mut self, base: &Snapshot, matrix: Mat4, proportional: Option<(f32, bool)>) {
         self.objects = base.objects.clone();
-        if self.mode == Mode::Object {
+        self.armature = base.armature.clone();
+        if self.mode == Mode::Armature {
+            self.armature = Arc::new(base.armature.transformed(&base.bones, matrix, self.bone_mirror));
+        } else if self.mode == Mode::Object {
             for o in &mut self.objects {
                 if base.selected.contains(&o.id) {
                     let target = matrix * o.transform.to_matrix();
@@ -790,6 +836,7 @@ impl Document {
         self.saved_bake_settings = self.bake_settings.clone();
         self.saved_recovery_edits = self.recovery_edits;
         self.saved_cage_edits = self.cage_edits.clone();
+        self.saved_armature = self.armature.clone();
         self.ui_revision += 1;
         Ok(())
     }
@@ -1189,6 +1236,15 @@ pub(super) fn from_mesh_with_topology(
         Some(VertexAttributeValues::Float32x4(v)) => Some(v),
         _ => None,
     };
+    let joints = match mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) {
+        Some(VertexAttributeValues::Uint16x4(v)) => Some(v),
+        _ => None,
+    };
+    let joint_weights = match mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) {
+        Some(VertexAttributeValues::Float32x4(v)) => Some(v),
+        _ => None,
+    };
+    let skins = joints.zip(joint_weights);
     let use_visible_colors = colors.is_some_and(|values| {
         polygons.is_none() || values.iter().any(|rgba| *rgba != [1.; 4])
     });
@@ -1199,6 +1255,8 @@ pub(super) fn from_mesh_with_topology(
         colors.map(Vec::len),
         id_colors.map(<[_]>::len),
         source_parts.map(<[_]>::len),
+        joints.map(Vec::len),
+        joint_weights.map(Vec::len),
     ]
     .into_iter()
     .flatten()
@@ -1283,6 +1341,12 @@ pub(super) fn from_mesh_with_topology(
                         |values| values[i],
                     ),
                     source_part: source_parts.and_then(|parts| parts[i].clone()),
+                    skin: skins.and_then(|(joints, weights)| {
+                        super::model_mesh::SkinWeights::blend([(
+                            Some(&super::model_mesh::SkinWeights { joints: joints[i], weights: weights[i] }),
+                            1.0,
+                        )])
+                    }),
                     source_normal: normals
                         .map(|v| Vec3::from_array(v[i]).normalize_or_zero())
                         .filter(|n| n.length_squared() > 0.0),

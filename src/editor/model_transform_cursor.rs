@@ -1,3 +1,4 @@
+use super::super::paint::engine::VisibleControls;
 use super::*;
 use bevy::{
     asset::RenderAssetUsages,
@@ -7,7 +8,7 @@ use bevy::{
 
 #[derive(Default)]
 pub(in crate::editor) struct StateCache {
-    icons: [Option<CursorIcon>; 3],
+    icons: [Option<CursorIcon>; 4],
     previous: Option<CursorIcon>,
     applied: Option<CursorIcon>,
 }
@@ -20,7 +21,11 @@ fn icon(path: &str, images: &mut Assets<Image>) -> Option<CursorIcon> {
           <path d="{path}" stroke="#ffffff" stroke-width="2"/>
         </g></svg>"##
     );
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    svg_icon(&svg, (16, 16), images)
+}
+
+fn svg_icon(svg: &str, hotspot: (u16, u16), images: &mut Assets<Image>) -> Option<CursorIcon> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32)?;
     resvg::render(
         &tree,
@@ -48,7 +53,7 @@ fn icon(path: &str, images: &mut Assets<Image>) -> Option<CursorIcon> {
     ));
     Some(CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
         handle: image,
-        hotspot: (16, 16),
+        hotspot,
         ..default()
     })))
 }
@@ -57,25 +62,36 @@ pub(in crate::editor) fn update(
     editor: Res<Editor>,
     state: Res<State>,
     window: Single<(Entity, &Window, Option<&CursorIcon>), With<PrimaryWindow>>,
+    canvas: Query<(&ComputedNode, &UiGlobalTransform), With<Canvas>>,
+    controls: VisibleControls,
+    drawer: Res<DrawerMotion>,
+    orientation: Option<Res<super::super::navigation_gizmo::State>>,
     mut images: ResMut<Assets<Image>>,
     mut cache: Local<StateCache>,
     mut commands: Commands,
 ) {
     let (entity, window, current) = *window;
-    let tool = state
-        .gesture
-        .as_ref()
-        .filter(|gesture| {
-            window.focused
-                && editor.pending.is_none()
-                && !editor.browser_popup
-                && !editor.hdri_library_open
-                && editor.viewing_image.is_none()
-                && editor.viewing_model == Some(gesture.model)
-                && matches!(state.mode(editor.viewing_model), Mode::Object | Mode::Edit)
-        })
-        .and_then(|gesture| gesture.transform_tool());
-    let Some(tool) = tool else {
+    let gesture = state.gesture.as_ref().filter(|gesture| {
+        window.focused
+            && editor.pending.is_none()
+            && !editor.browser_popup
+            && !editor.hdri_library_open
+            && editor.viewing_image.is_none()
+            && editor.viewing_model == Some(gesture.model)
+            && matches!(state.mode(editor.viewing_model), Mode::Object | Mode::Edit | Mode::Armature)
+    });
+    let knife = gesture.is_some_and(|gesture| gesture.is_knifing())
+        && window.cursor_position().is_some_and(|point| {
+            input::rect(&canvas).is_some_and(|rect| rect.contains(point))
+                && !drawer.resizing
+                && !drawer.covers(point, window)
+                && !controls.contains(point)
+                && !orientation
+                    .as_ref()
+                    .is_some_and(|gizmo| gizmo.blocks_input())
+        });
+    let tool = gesture.and_then(|gesture| gesture.transform_tool());
+    if tool.is_none() && !knife {
         if let Some(applied) = cache.applied.take()
             && current == Some(&applied)
         {
@@ -87,26 +103,38 @@ pub(in crate::editor) fn update(
         }
         cache.previous = None;
         return;
-    };
+    }
     let (index, path, fallback) = match tool {
-        Tool::Universal | Tool::Move => (
+        Some(Tool::Universal | Tool::Move) => (
             0,
             "M16 6v20 M6 16h20 M12 10l4-4 4 4 M12 22l4 4 4-4 M10 12l-4 4 4 4 M22 12l4 4-4 4",
             SystemCursorIcon::Move,
         ),
-        Tool::Rotate => (
+        Some(Tool::Rotate) => (
             1,
             "M25 15a9 9 0 1 1-3-6l3 3 M25 6v6h-6",
             SystemCursorIcon::Crosshair,
         ),
-        Tool::Scale => (
+        Some(Tool::Scale) => (
             2,
             "M7 25 25 7 M7 18v7h7 M18 7h7v7",
             SystemCursorIcon::NeswResize,
         ),
+        None => (3, "", SystemCursorIcon::Crosshair),
     };
     let desired = cache.icons[index]
-        .get_or_insert_with(|| icon(path, &mut images).unwrap_or_else(|| fallback.into()))
+        .get_or_insert_with(|| {
+            if knife {
+                svg_icon(
+                    include_str!("../../assets/icons/knife-cursor.svg"),
+                    (4, 4),
+                    &mut images,
+                )
+            } else {
+                icon(path, &mut images)
+            }
+            .unwrap_or_else(|| fallback.into())
+        })
         .clone();
     if cache.applied.is_none() || current != cache.applied.as_ref() {
         cache.previous = current.cloned();

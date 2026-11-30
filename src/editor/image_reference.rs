@@ -336,6 +336,20 @@ impl ReferenceRender {
         self.edit_selected(tab, photo, |model| model.pose = pose)
     }
 
+    /// Moves the model and re-poses it as one undo step, for the hips handle.
+    pub(super) fn pose_and_move_selected(
+        &mut self,
+        tab: usize,
+        photo: &mut super::photo_document::PhotoDocument,
+        pose: crate::Pose,
+        joints: rig::Rotations,
+    ) -> Result<(), String> {
+        self.edit_selected(tab, photo, |model| {
+            model.pose = pose;
+            model.joints = joints;
+        })
+    }
+
     pub(super) fn pose_selected(
         &mut self,
         tab: usize,

@@ -12,6 +12,10 @@ pub(super) fn click(
     cursor: Vec2,
     mode: AreaMode,
 ) {
+    if doc.mode == Mode::Armature {
+        bones::click(doc, viewer, rect, cursor, mode);
+        return;
+    }
     let (origin, direction) = ray(viewer, rect, cursor);
     if doc.mode == Mode::Object {
         if state.tool != Tool::Universal {
@@ -113,6 +117,10 @@ pub(super) fn select(
     area: Rect,
     mode: AreaMode,
 ) {
+    if doc.mode == Mode::Armature {
+        bones::select_rect(doc, viewer, viewport, area, mode);
+        return;
+    }
     if doc.mode == Mode::Object {
         let hits = doc
             .objects

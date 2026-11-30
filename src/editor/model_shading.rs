@@ -164,6 +164,7 @@ pub(in crate::editor) fn setup_toolbar(
 
 pub(super) fn refresh(
     editor: Res<Editor>,
+    editing: Res<editing::State>,
     shading: Res<Shading>,
     scene: Option<Res<crate::editor::scene_shading::Shading>>,
     mut toolbar: Query<&mut Node, With<ShadingToolbar>>,
@@ -175,7 +176,9 @@ pub(super) fn refresh(
     )>,
 ) {
     if let Ok(mut node) = toolbar.single_mut() {
-        let display = if editor.viewing_image.is_none() {
+        let display = if editor.viewing_image.is_none()
+            && editing.mode(editor.viewing_model) != crate::editor::model_document::Mode::Paint
+        {
             Display::Flex
         } else {
             Display::None

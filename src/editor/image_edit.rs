@@ -53,6 +53,18 @@ pub(in crate::editor) enum ToolMenu {
     Eraser,
 }
 
+/// One-step edits of a rigged reference model's pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::editor) enum PoseEdit {
+    ResetAll,
+    ResetJoint,
+    /// Swap the left and right sides of the whole pose.
+    Mirror,
+    /// Copy the selected limb onto the other side.
+    CopySide,
+    Preset(crate::editor::image_reference::rig::Preset),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in crate::editor) enum EditAction {
     Menu,
@@ -62,6 +74,7 @@ pub(in crate::editor) enum EditAction {
     ModelTool(Tool),
     ModelPose,
     ModelPoseReset,
+    ModelPoseEdit(PoseEdit),
     ModelPanel,
     EraserMode(EraserMode),
     DrawingTool,
@@ -222,7 +235,7 @@ pub(in crate::editor) struct State {
     pub(in crate::editor) model_tool: Option<Tool>,
     pub(in crate::editor) model_has_rig: bool,
     pub(super) model_posing: bool,
-    pub(super) model_pose_reset: bool,
+    pub(super) model_pose_command: Option<PoseEdit>,
     pub(super) model_panel_open: bool,
     pub selection: selection::SelectionState,
     pub layers: layers::LayerState,
@@ -522,11 +535,11 @@ impl State {
             EditAction::ModelTool(_) | EditAction::ModelPanel => {
                 self.editing(id) && self.model_reference(id).is_some()
             }
-            EditAction::ModelPose | EditAction::ModelPoseReset => {
+            EditAction::ModelPose | EditAction::ModelPoseReset | EditAction::ModelPoseEdit(_) => {
                 self.editing(id)
                     && self.model_has_rig
                     && self.model_reference(id).is_some()
-                    && (!matches!(action, EditAction::ModelPoseReset) || self.model_posing)
+                    && (matches!(action, EditAction::ModelPose) || self.model_posing)
             }
             EditAction::Selection(selection::SelectionAction::FlipSelection(_)) => {
                 self.editing(id)
@@ -1045,7 +1058,10 @@ pub(super) fn update(
                 viewer.gesture = None;
             }
             EditAction::ModelPoseReset if state.available(action, Some(id)) => {
-                state.model_pose_reset = true;
+                state.model_pose_command = Some(PoseEdit::ResetAll);
+            }
+            EditAction::ModelPoseEdit(edit) if state.available(action, Some(id)) => {
+                state.model_pose_command = Some(edit);
             }
             EditAction::ModelTool(tool) => {
                 if state.model_reference(Some(id)).is_some() {
@@ -1819,6 +1835,28 @@ pub(in crate::editor) fn shortcuts(
         }
     } else {
         if viewer.edit.model_reference(viewer.tab).is_some() {
+            if viewer.edit.model_posing {
+                let edit = if keys.just_pressed(KeyCode::KeyM) {
+                    Some(
+                        if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                            PoseEdit::CopySide
+                        } else {
+                            PoseEdit::Mirror
+                        },
+                    )
+                } else if keys.any_just_pressed([KeyCode::Delete, KeyCode::Backspace])
+                    && viewer.bone_selection.is_some()
+                {
+                    // Del resets the selected joint rather than deleting the layer.
+                    Some(PoseEdit::ResetJoint)
+                } else {
+                    None
+                };
+                if let Some(edit) = edit {
+                    actions.write(Action::ImageEdit(EditAction::ModelPoseEdit(edit)));
+                    return true;
+                }
+            }
             if keys.just_pressed(KeyCode::KeyN)
                 && !keys.any_pressed([
                     KeyCode::ShiftLeft,

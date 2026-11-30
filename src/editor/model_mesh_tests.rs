@@ -780,6 +780,7 @@ fn split_quad() -> Geometry {
                         id_color: None,
                         source_part: None,
                         source_normal: Some(Vec3::Z),
+                        skin: None,
                     })
                     .collect(),
                 material: 0,

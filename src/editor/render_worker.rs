@@ -18,7 +18,8 @@ pub(super) fn window(title: &str, worker: bool) -> Window {
     Window {
         title: title.to_owned(),
         decorations: false,
-        visible: !worker,
+        // Startup queues maximization before revealing the interactive window.
+        visible: false,
         focused: !worker,
         resolution: if worker {
             WindowResolution::new(1280, 800).with_scale_factor_override(1.0)
@@ -60,9 +61,9 @@ mod tests {
     }
 
     #[test]
-    fn normal_editor_window_preserves_interactive_defaults() {
+    fn normal_editor_window_starts_hidden_until_startup_sets_its_size() {
         let window = window("Editor", false);
-        assert!(window.visible);
+        assert!(!window.visible);
         assert!(window.focused);
         assert_eq!(window.resolution.width(), 1280.0);
         assert_eq!(window.resolution.height(), 760.0);

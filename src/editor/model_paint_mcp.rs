@@ -2057,7 +2057,7 @@ fn snapshot(
             "can_undo_replacement": doc.can_restore_paint_mesh(false),
             "can_redo_replacement": doc.can_restore_paint_mesh(true),
         },
-        "mode": match doc.mode { Mode::Object => "object", Mode::Edit => "edit", Mode::Uv => "uv", Mode::Paint => "paint" },
+        "mode": match doc.mode { Mode::Object => "object", Mode::Edit => "edit", Mode::Uv => "uv", Mode::Paint => "paint", Mode::Armature => "armature" },
         "dirty": doc.dirty(),
         "paint_busy": paint_work_pending(doc, session),
         "surface_selection": bound.and_then(|session| {

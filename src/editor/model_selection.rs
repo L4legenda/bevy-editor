@@ -17,7 +17,6 @@ use bevy::{
 
 // Keep the object bounds and transform controls legible under HDR tonemapping.
 pub(super) const SELECTED: Color = Color::linear_rgb(2.8, 2.2, 1.3);
-pub(super) const BORDER: Color = Color::srgb(0.055, 0.035, 0.085);
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub(in crate::editor) struct SelectedDepth;
@@ -129,14 +128,15 @@ impl FeedbackMesh {
             self.push(point, Vec3::Z, uv, color.extend(0.5));
         }
     }
-    fn edge(&mut self, a: Vec3, b: Vec3, colors: [Vec3; 2]) {
+    fn edge(&mut self, a: Vec3, b: Vec3, colors: [Vec3; 2], selected: bool) {
         let direction = (b - a).normalize_or_zero();
+        let primitive = if selected { 2.0 } else { 1.0 };
         for (end, side) in [(0, -1.), (0, 1.), (1, 1.), (0, -1.), (1, 1.), (1, -1.)] {
             self.push(
                 [a, b][end],
                 direction,
                 Vec2::new(side, end as f32),
-                colors[end].extend(1.0),
+                colors[end].extend(primitive),
             );
         }
     }
@@ -214,6 +214,7 @@ fn selection_geometry(
                 world(mesh.positions[edge.0]),
                 world(mesh.positions[edge.1]),
                 colors,
+                true,
             );
         }
     }
@@ -255,7 +256,7 @@ fn geometry(doc: &Document, state: &State, transforming: bool) -> FeedbackMesh {
             } else {
                 WIRE_EDGE
             };
-            result.edge(world(edge.0), world(edge.1), [color; 2]);
+            result.edge(world(edge.0), world(edge.1), [color; 2], false);
         }
         if editing && doc.selection.kind == Element::Vertex {
             for vertex in 0..mesh.positions.len() {
@@ -420,6 +421,13 @@ impl State {
         if doc.mode == Mode::Uv {
             return Some(format!("UV · {}", doc.active()?.name));
         }
+        if doc.mode == Mode::Armature {
+            let armature = &doc.armature;
+            let count = armature.selected_bones(&doc.bones).len();
+            let active = doc.bones.active.and_then(|bone| armature.bones.get(bone))
+                .map_or(String::new(), |bone| format!(" · {}", bone.name));
+            return Some(format!("Кости · выбрано {count} из {}{active}", armature.bones.len()));
+        }
         if doc.mode == Mode::Object {
             return Some(match doc.selected.len() {
                 0 => "Объект · ничего не выбрано".into(),
@@ -452,35 +460,4 @@ impl State {
             object.name
         ))
     }
-}
-
-/// Screen-space border offsets, without rebuilding topology or casting rays.
-pub(super) fn edge_border(
-    viewer: &Viewer,
-    rect: Rect,
-    pose: &Transform,
-    a: Vec3,
-    b: Vec3,
-) -> Option<[Vec3; 4]> {
-    let pixel = |p: Vec3| {
-        let p = p - pose.translation;
-        let depth = p.dot(*pose.forward());
-        (viewer.orthographic || depth > 0.000001).then(|| {
-            let scale = view_height(viewer, depth) / rect.height();
-            (
-                Vec2::new(p.dot(*pose.right()), -p.dot(*pose.up())) / scale,
-                scale,
-            )
-        })
-    };
-    let (pa, sa) = pixel(a)?;
-    let (pb, sb) = pixel(b)?;
-    let n = (pb - pa).perp().normalize_or_zero();
-    let direction = (*pose.right() * n.x - *pose.up() * n.y) * 2.25;
-    Some([
-        a + direction * sa,
-        b + direction * sb,
-        a - direction * sa,
-        b - direction * sb,
-    ])
 }

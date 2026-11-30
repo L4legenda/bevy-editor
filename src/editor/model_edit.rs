@@ -23,6 +23,8 @@ use snapping::SnapTarget;
 
 #[path = "model_area.rs"]
 pub(super) mod area;
+#[path = "model_bones.rs"]
+pub(in crate::editor) mod bones;
 #[path = "model_edit_controls.rs"]
 pub(in crate::editor) mod controls;
 #[path = "model_transform_cursor.rs"]
@@ -57,6 +59,7 @@ pub(in crate::editor) enum EditAction {
     Operate(Operation),
     ExtrudeTool,
     BeginExtrude,
+    BevelTool,
     BeginBevel { vertices: bool },
     BeginLoopCut,
     AdjustLoopCut,
@@ -97,6 +100,7 @@ pub(in crate::editor) enum EditAction {
     BoxSelect,
     Bisect,
     BeginKnife { only_selected: bool },
+    Bones(bones::BoneAction),
 }
 
 /// Shared header controls act on the currently opened model document.
@@ -130,6 +134,7 @@ struct Saving {
     custom_bakes: Arc<Vec<crate::editor::model_paint_data::custom::Recipe>>,
     bake_settings: crate::editor::model_bake_settings::Settings,
     cage_edits: Arc<crate::editor::model_cage_data::Edits>,
+    armature: Arc<document::armature::Armature>,
     recovery_edits: u64,
     task: Task<Result<document::glb::Glb, String>>,
     reply: Option<SaveReply>,
@@ -167,11 +172,13 @@ pub(in crate::editor) struct State {
     last_bevel: HashMap<usize, input::LastBevel>,
     last_loop_cut: HashMap<usize, input::LastLoopCut>,
     pub hover: Option<crate::editor::viewport::TransformHandle>,
+    pub bone_hover: Option<document::armature::Pick>,
     bvh: input::Bvh,
     pub(super) bvh_stamp: Option<(usize, u64)>,
     pub(super) last_model: Option<usize>,
     pub tool: Tool,
     pub(super) extrude_tool: bool,
+    pub(super) bevel_tool: bool,
     pub xray: bool,
     face_sides: FaceSides,
     pub local: bool,
@@ -206,11 +213,13 @@ impl Default for State {
             last_bevel: HashMap::new(),
             last_loop_cut: HashMap::new(),
             hover: None,
+            bone_hover: None,
             bvh: default(),
             bvh_stamp: None,
             last_model: None,
             tool: Tool::Universal,
             extrude_tool: false,
+            bevel_tool: false,
             xray: false,
             face_sides: FaceSides::Auto,
             local: false,
@@ -247,7 +256,9 @@ impl State {
                     || state.bake_settings != doc.saved_bake_settings
                     || doc.preview_shader_dirty()
                     || (!Arc::ptr_eq(&state.cage_edits, &doc.saved_cage_edits)
-                        && state.cage_edits != doc.saved_cage_edits),
+                        && state.cage_edits != doc.saved_cage_edits)
+                    || (!Arc::ptr_eq(&state.armature, &doc.saved_armature)
+                        && *state.armature != *doc.saved_armature),
             )
     }
 
@@ -308,6 +319,7 @@ impl State {
             custom_bakes,
             bake_settings,
             cage_edits,
+            armature: doc.armature.clone(),
             recovery_edits: doc.recovery_edits,
             reply: None,
             task: AsyncComputeTaskPool::get().spawn(async move {
@@ -337,7 +349,8 @@ impl State {
                 .is_some_and(|gesture| gesture.loop_control_active(control)),
             EditAction::Mode(mode) => self.mode(index) == mode,
             EditAction::Element(kind) => doc.is_some_and(|d| d.selection.kind == kind),
-            EditAction::Tool(tool) => !self.extrude_tool && self.tool == tool,
+            EditAction::Tool(tool) => !self.extrude_tool && !self.bevel_tool && self.tool == tool,
+            EditAction::BevelTool => self.bevel_tool && self.mode(index) == Mode::Edit,
             EditAction::ExtrudeTool => self.extrude_tool && self.mode(index) == Mode::Edit,
             EditAction::BeginBevel { vertices: false } => self
                 .gesture
@@ -363,6 +376,7 @@ impl State {
                 .gesture
                 .as_ref()
                 .is_some_and(input::Gesture::is_knifing),
+            EditAction::Bones(action) => doc.is_some_and(|d| bones::active(d, action)),
             _ => false,
         }
     }
@@ -400,6 +414,12 @@ impl State {
         let Some(doc) = doc else {
             return false;
         };
+        if let EditAction::Bones(bone) = action {
+            return doc.mode == Mode::Armature && bones::available(self, doc, bone);
+        }
+        if doc.mode == Mode::Armature && bones::remap(action).is_none() {
+            return false;
+        }
         if matches!(doc.mode, Mode::Uv | Mode::Paint)
             && !matches!(
                 action,
@@ -435,6 +455,7 @@ impl State {
                     .is_some_and(|last| doc.mode == Mode::Edit && last.revision == doc.revision)
                     && self.gesture.is_none()
             }
+            EditAction::BevelTool => self.gesture.is_none() && doc.mode == Mode::Edit,
             EditAction::BeginBevel { .. } => {
                 self.gesture.is_none() && doc.mode == Mode::Edit && doc.selection_center().is_some()
             }
@@ -450,7 +471,7 @@ impl State {
                 doc.can_assign_material() && self.gesture.is_none() && !doc.paint_busy
             }
             EditAction::Pivot(_) | EditAction::SnapTarget(_) => {
-                matches!(doc.mode, Mode::Object | Mode::Edit) && self.gesture.is_none()
+                matches!(doc.mode, Mode::Object | Mode::Edit | Mode::Armature) && self.gesture.is_none()
             }
             EditAction::SelectEdgeLoop
             | EditAction::Operate(
@@ -508,6 +529,7 @@ impl State {
             return;
         };
         self.extrude_tool = false;
+        self.bevel_tool = false;
         self.box_start = None;
         self.menu = false;
         self.bisect = false;
@@ -515,6 +537,9 @@ impl State {
         viewer.gesture = None;
         doc.set_mode(mode);
         self.status.clear();
+        if mode == Mode::Armature {
+            self.status = "Кости · Shift+A — добавить · E — выдавить · G/R/S — двигать · X — удалить · Ctrl+P — родитель · Tab — выйти".into();
+        }
     }
 
     pub(super) fn clear_gesture(&mut self, _doc_index: Option<usize>, cancel: bool) {
@@ -534,10 +559,15 @@ impl State {
                     }
                     self.status.clear();
                 } else if doc.validate().is_ok() {
-                    doc.checkpoint(gesture.base);
+                    doc.checkpoint(gesture.origin());
                 } else {
-                    doc.restore(gesture.base);
-                    self.status = "Преобразование отменено: вырожденная геометрия".into();
+                    let error = doc.validate().unwrap_err();
+                    doc.restore(gesture.origin());
+                    self.status = if doc.mode == Mode::Armature {
+                        format!("Преобразование отменено: {error}")
+                    } else {
+                        "Преобразование отменено: вырожденная геометрия".into()
+                    };
                 }
             }
         }
@@ -624,8 +654,10 @@ pub(super) fn initialize(
             }
             let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
             if let Some(mesh) = node.mesh() {
-                if node.skin().is_some() || mesh.primitives().any(|p| p.morph_targets().len() > 0) {
-                    return Err("Сетки со скелетом или morph targets доступны для просмотра; топология защищена от повреждения".into());
+                // Skinned meshes are editable: joint weights travel with the corners.
+                // Morph targets store per-vertex offsets that topology edits would scramble.
+                if mesh.primitives().any(|p| p.morph_targets().len() > 0) {
+                    return Err("Сетки с morph targets (shape keys) доступны только для просмотра; топология защищена от повреждения".into());
                 }
                 if !world.is_finite() || world.determinant().abs() < 1.0e-20 {
                     return Err("Матрица объекта содержит нулевой масштаб; примените трансформации в исходном файле".into());
@@ -679,6 +711,18 @@ pub(super) fn initialize(
                         if let Some(v) = reader.read_tex_coords(channel) {
                             data.insert_attribute(attribute, v.into_f32().collect::<Vec<_>>());
                         }
+                    }
+                    if let Some(joints) = reader.read_joints(0)
+                        && let Some(weights) = reader.read_weights(0)
+                    {
+                        data.insert_attribute(
+                            Mesh::ATTRIBUTE_JOINT_INDEX,
+                            bevy::mesh::VertexAttributeValues::Uint16x4(joints.into_u16().collect()),
+                        );
+                        data.insert_attribute(
+                            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+                            weights.into_f32().collect::<Vec<_>>(),
+                        );
                     }
                     if let Some(v) = reader.read_colors(0) {
                         data.insert_attribute(
@@ -977,9 +1021,9 @@ pub(super) fn process_actions(
     materials: &mut Assets<StandardMaterial>,
     shift: bool,
 ) {
-    if let Some((index, objects, custom_bakes, bake_settings, cage_edits, recovery_edits, result, reply)) = state.saving.as_mut().and_then(|job| {
+    if let Some((index, objects, custom_bakes, bake_settings, cage_edits, armature, recovery_edits, result, reply)) = state.saving.as_mut().and_then(|job| {
         block_on(poll_once(&mut job.task)).map(|result| {
-            (job.index, job.objects.clone(), job.custom_bakes.clone(), job.bake_settings.clone(), job.cage_edits.clone(), job.recovery_edits, result, job.reply.take())
+            (job.index, job.objects.clone(), job.custom_bakes.clone(), job.bake_settings.clone(), job.cage_edits.clone(), job.armature.clone(), job.recovery_edits, result, job.reply.take())
         })
     }) {
         state.saving = None;
@@ -992,6 +1036,7 @@ pub(super) fn process_actions(
                     doc.saved_custom_bakes = custom_bakes;
                     doc.saved_bake_settings = bake_settings;
                     doc.saved_cage_edits = cage_edits;
+                    doc.saved_armature = armature;
                     doc.saved_recovery_edits = recovery_edits;
                     doc.ui_revision += 1;
                     if !doc.dirty() {
@@ -1108,6 +1153,17 @@ pub(super) fn process_actions(
         if state.mode(Some(index)) == Mode::Uv && !state.available(action, Some(index)) {
             continue;
         }
+        let action = if state.mode(Some(index)) == Mode::Armature {
+            match bones::remap(action) {
+                Some(action) => action,
+                None => {
+                    state.status = "В режиме «Кости» эта команда недоступна".into();
+                    continue;
+                }
+            }
+        } else {
+            action
+        };
         if state.input_error.is_some()
             && !matches!(action, EditAction::Cancel | EditAction::Wireframe)
         {
@@ -1151,10 +1207,22 @@ pub(super) fn process_actions(
                 state.bisect = false;
                 state.bisect_start = None;
                 state.extrude_tool = false;
+                state.bevel_tool = false;
             }
             EditAction::ExtrudeTool => {
                 if state.available(action, Some(index)) {
                     state.extrude_tool = !state.extrude_tool;
+                    state.bevel_tool = false;
+                    state.box_start = None;
+                    state.box_armed = false;
+                    state.bisect = false;
+                    state.bisect_start = None;
+                }
+            }
+            EditAction::BevelTool => {
+                if state.available(action, Some(index)) {
+                    state.bevel_tool = !state.bevel_tool;
+                    state.extrude_tool = false;
                     state.box_start = None;
                     state.box_armed = false;
                     state.bisect = false;
@@ -1163,6 +1231,7 @@ pub(super) fn process_actions(
             }
             EditAction::BeginExtrude => {
                 if state.available(action, Some(index)) {
+                    state.bevel_tool = false;
                     let doc = &state.documents[&index];
                     state.gesture = input::Gesture::extrude(doc, index, &viewer);
                     state.box_start = None;
@@ -1211,6 +1280,7 @@ pub(super) fn process_actions(
                 state.menu = false;
                 state.add_menu = false;
                 state.extrude_tool = false;
+                state.bevel_tool = false;
                 viewer.gesture = None;
             }
             EditAction::BeginKnife { only_selected } => {
@@ -1226,6 +1296,7 @@ pub(super) fn process_actions(
                 state.menu = false;
                 state.add_menu = false;
                 state.extrude_tool = false;
+                state.bevel_tool = false;
                 viewer.gesture = None;
             }
             EditAction::Begin(tool) => {
@@ -1244,6 +1315,7 @@ pub(super) fn process_actions(
                 state.box_auto = false;
                 state.tool = tool;
                 state.extrude_tool = false;
+                state.bevel_tool = false;
                 state.clear_gesture(Some(index), true);
             }
             EditAction::Xray => state.xray = !state.xray,
@@ -1275,6 +1347,7 @@ pub(super) fn process_actions(
             }
             EditAction::Bisect => {
                 state.extrude_tool = false;
+                state.bevel_tool = false;
                 state.bisect = state.mode(Some(index)) == Mode::Edit;
                 state.bisect_start = None;
                 state.box_armed = false;
@@ -1292,6 +1365,7 @@ pub(super) fn process_actions(
                 }
             }
             EditAction::Mode(mode) => state.set_model_mode(index, mode, viewer),
+            EditAction::Bones(bone) => bones::act(state, index, bone, viewer, shift),
             _ => {
                 state.clear_gesture(Some(index), false);
                 let Some(doc) = state.documents.get_mut(&index) else {
@@ -1306,6 +1380,7 @@ pub(super) fn process_actions(
                     match action {
                         EditAction::ToggleMode => {
                             state.extrude_tool = false;
+                            state.bevel_tool = false;
                             state.box_start = None;
                             doc.set_mode(if doc.mode == Mode::Object {
                                 Mode::Edit
@@ -1596,6 +1671,10 @@ pub(in crate::editor) fn shortcuts(
     }
     if keys.just_pressed(KeyCode::Home) {
         actions.write(Action::ModelView(ModelViewAction::Fit));
+        return true;
+    }
+    if mode == Mode::Armature && let Some(bone) = bones::shortcut(keys) {
+        actions.write(Action::ModelView(ModelViewAction::Edit(EditAction::Bones(bone))));
         return true;
     }
     let control = keys.any_pressed([

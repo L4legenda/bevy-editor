@@ -5,6 +5,14 @@ use bevy::{math::Affine3A, mesh::skinning::SkinnedMesh, prelude::*};
 #[path = "image_reference_ik.rs"]
 mod ik;
 pub(in crate::editor) use ik::{Effector, Reach};
+#[path = "image_reference_pose.rs"]
+mod pose;
+pub(in crate::editor) use pose::{Part, Preset, Side, clamp_offset};
+/// Naming helpers shared with the 3D armature editor.
+pub(in crate::editor) use pose::{label as joint_label, mirror_name, part as joint_part, side as joint_side};
+#[path = "image_reference_trunk.rs"]
+mod trunk;
+pub(in crate::editor) use trunk::{Bend, Trunk};
 
 /// Sparse local rotation offsets keyed by a path through the imported scene.
 pub(in crate::editor) type Rotations = BTreeMap<String, [f32; 4]>;
@@ -35,13 +43,22 @@ struct Node {
 pub(in crate::editor) struct Rig {
     nodes: Vec<Node>,
     limbs: Vec<ik::Limb>,
+    chains: Vec<trunk::Chain>,
 }
 
 pub(in crate::editor) struct Joint<'a> {
     pub key: &'a str,
     pub name: &'a str,
+    /// Readable Russian name such as «Левый локоть».
+    pub label: String,
+    pub part: Part,
+    pub side: Side,
+    /// Index of the nearest displayed ancestor in the returned list.
+    pub parent: Option<usize>,
     pub position: Vec3,
     pub effector: Option<Effector>,
+    /// Torso or head control carried by this joint.
+    pub trunk: Option<Trunk>,
     /// Converts the saved rotation offset from rest into model space.
     pub basis: Quat,
 }
@@ -106,7 +123,12 @@ impl Source<'_, '_> {
 impl Rig {
     fn from_nodes(nodes: Vec<Node>) -> Self {
         let limbs = ik::Limb::find(&nodes);
-        Self { nodes, limbs }
+        let chains = trunk::Chain::find(&nodes);
+        Self {
+            nodes,
+            limbs,
+            chains,
+        }
     }
 
     pub(super) fn contains_pose(&self, rotations: &Rotations) -> bool {
@@ -178,30 +200,61 @@ impl Rig {
 
     pub(in crate::editor) fn joints(&self, rotations: &Rotations) -> Vec<Joint<'_>> {
         let transforms = self.transforms(rotations);
-        self.nodes
-            .iter()
-            .zip(&transforms)
-            .enumerate()
-            .filter_map(|(index, (node, transform))| {
-                (node.joint
-                    && !node.name.ends_with("_leaf")
-                    && !node.name.ends_with("_leaf_l")
-                    && !node.name.ends_with("_leaf_r"))
-                .then(|| Joint {
-                    key: &node.key,
-                    name: &node.name,
-                    position: transform.affine.translation.into(),
-                    effector: self
-                        .limbs
-                        .iter()
-                        .find(|limb| limb.tip == index)
-                        .map(|limb| limb.kind),
-                    basis: node
-                        .parent
-                        .map_or(Quat::IDENTITY, |index| transforms[index].rotation)
-                        * node.rest.rotation,
-                })
-            })
-            .collect()
+        let mut shown: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        let mut joints: Vec<Joint<'_>> = Vec::new();
+        let mut spine = 0;
+        for (index, (node, transform)) in self.nodes.iter().zip(&transforms).enumerate() {
+            let part = pose::part(&node.name);
+            // Leaves only mark bone ends, and the floor root duplicates the
+            // model's own transform tools.
+            if !node.joint
+                || part == Part::Root
+                || node.name.ends_with("_leaf")
+                || node.name.ends_with("_leaf_l")
+                || node.name.ends_with("_leaf_r")
+            {
+                continue;
+            }
+            let side = pose::side(&node.name);
+            let ordinal = if part == Part::Spine {
+                spine += 1;
+                spine - 1
+            } else {
+                0
+            };
+            shown[index] = Some(joints.len());
+            joints.push(Joint {
+                key: &node.key,
+                name: &node.name,
+                label: pose::label(&node.name, part, side, ordinal),
+                part,
+                side,
+                parent: std::iter::successors(node.parent, |i| self.nodes[*i].parent)
+                    .find_map(|i| shown[i]),
+                // The head handle is drawn where it is dragged.
+                position: self
+                    .chains
+                    .iter()
+                    .find(|c| c.handle == index && c.kind == Trunk::Head)
+                    .and_then(|c| self.head_point(c.handle, &transforms))
+                    .unwrap_or(transform.affine.translation.into()),
+                effector: self
+                    .limbs
+                    .iter()
+                    .find(|limb| limb.tip == index)
+                    .map(|limb| limb.kind),
+                trunk: self
+                    .chains
+                    .iter()
+                    .find(|chain| chain.handle == index)
+                    .map(|chain| chain.kind)
+                    .or((part == Part::Pelvis).then_some(Trunk::Hips)),
+                basis: node
+                    .parent
+                    .map_or(Quat::IDENTITY, |index| transforms[index].rotation)
+                    * node.rest.rotation,
+            });
+        }
+        joints
     }
 }

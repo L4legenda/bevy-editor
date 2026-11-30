@@ -178,12 +178,6 @@ enum Action {
     BrowserCreateImage,
     BrowserNewScene,
     BrowserImportModel,
-    BrowserAutoUnwrap,
-    BrowserDetectUdim,
-    BrowserTextureSize,
-    BrowserBakeOnLoad,
-    BrowserBakeQuality,
-    BrowserBakeMatchNames,
     BrowserCreateScene,
     BrowserDialogueMenu,
     BrowserPrimitiveMenu,
@@ -438,12 +432,6 @@ impl Editor {
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel
-                | Action::BrowserAutoUnwrap
-                | Action::BrowserDetectUdim
-                | Action::BrowserTextureSize
-                | Action::BrowserBakeOnLoad
-                | Action::BrowserBakeQuality
-                | Action::BrowserBakeMatchNames
                 | Action::BrowserCreateScene
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu
@@ -1354,6 +1342,8 @@ fn setup(
 ) {
     if render_worker.is_none() {
         chrome.set_maximized(&mut window, true);
+        // Bevy's winit backend applies the maximize request before showing the window.
+        window.visible = true;
     }
     let discover_models = editor.project.catalog.iter().all(|m| {
         m.asset.starts_with(".bevy-editor/missing/") || editor.root.join(&m.asset).is_file()
@@ -1849,12 +1839,6 @@ fn handle_actions(
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel
-                | Action::BrowserAutoUnwrap
-                | Action::BrowserDetectUdim
-                | Action::BrowserTextureSize
-                | Action::BrowserBakeOnLoad
-                | Action::BrowserBakeQuality
-                | Action::BrowserBakeMatchNames
                 | Action::BrowserCreateScene
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu

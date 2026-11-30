@@ -587,6 +587,27 @@ fn gpu_uv_workspace_unwraps_previews_edits_and_saves_without_scene_changes() {
     });
     warm(&mut app, 35);
     assert_eq!(app.world().resource::<State>().mode(Some(0)), Mode::Uv);
+    // Visiting paint mode moves the 3D view into its own pane; returning must keep it left of the UV map.
+    let content = app.world().resource::<ViewerUi>().content;
+    for mode in [Mode::Paint, Mode::Uv] {
+        app.world_mut()
+            .write_message(Action::ModelView(ModelViewAction::Edit(EditAction::Mode(mode))));
+        warm(&mut app, 30);
+        if mode == Mode::Paint {
+            let world = app.world_mut();
+            let parent = world
+                .query_filtered::<&ChildOf, With<Canvas>>()
+                .single(world)
+                .unwrap()
+                .parent();
+            assert_ne!(parent, content, "paint mode hosts the 3D view in its own pane");
+        }
+    }
+    assert_eq!(app.world().resource::<State>().mode(Some(0)), Mode::Uv);
+    {
+        let first = app.world().get::<Children>(content).unwrap()[0];
+        assert!(app.world().get::<Canvas>(first).is_some(), "3D view must stay first in the split row");
+    }
     let original = app.world().resource::<State>().documents[&0]
         .objects
         .clone();
@@ -706,6 +727,30 @@ fn gpu_uv_workspace_unwraps_previews_edits_and_saves_without_scene_changes() {
     assert!(!app.world().resource::<State>().documents[&0].dirty());
     uv_click(&mut app, window, UvAction::DetectUdim);
     assert!(app.world().resource::<UvState>().detect_udim_on_import());
+    // Import preferences moved here from the file manager's context menu.
+    {
+        use super::ImportSetting;
+        let auto = app.world().resource::<UvState>().auto_unwrap();
+        uv_click(&mut app, window, UvAction::Import(ImportSetting::AutoUnwrap));
+        assert_eq!(app.world().resource::<UvState>().auto_unwrap(), auto.next());
+        let size = app.world().resource::<UvState>().texture_size_on_import();
+        uv_click(&mut app, window, UvAction::Import(ImportSetting::TextureSize));
+        assert_ne!(app.world().resource::<UvState>().texture_size_on_import(), size);
+        let bake = app.world().resource::<UvState>().bake_on_load();
+        uv_click(&mut app, window, UvAction::Import(ImportSetting::BakeOnLoad));
+        assert_eq!(app.world().resource::<UvState>().bake_on_load(), !bake);
+        let quality = app.world().resource::<UvState>().bake_defaults().quality;
+        uv_click(&mut app, window, UvAction::Import(ImportSetting::BakeQuality));
+        assert_ne!(app.world().resource::<UvState>().bake_defaults().quality, quality);
+        let names = app.world().resource::<UvState>().bake_defaults().match_names;
+        uv_click(&mut app, window, UvAction::Import(ImportSetting::BakeMatchNames));
+        assert_eq!(app.world().resource::<UvState>().bake_defaults().match_names, !names);
+        assert!(!app.world().resource::<State>().documents[&0].dirty());
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        capture_when(&mut app, &target, &out.join("09-import-settings.png"), |_| true);
+    }
 
     fn wait_for_proposal(app: &mut App) {
         let start = std::time::Instant::now();

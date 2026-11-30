@@ -338,8 +338,7 @@ pub(in crate::editor) struct ContextUi {
     menu: Entity,
     menu_title: Entity,
     new_folder: Entity,
-    creation: [Entity; 12],
-    import_labels: [(Entity, Entity); 6],
+    creation: [Entity; 6],
     open: Entity,
     instance: Entity,
     open_icon: Entity,
@@ -582,28 +581,6 @@ pub(super) fn setup(commands: &mut Commands, root: Entity, font_handle: &Handle<
     });
     let icon = icons::themed(commands, import, icons::Glyph::Box, 16.0);
     commands.entity(import).insert_children(0, &[icon]);
-    let import_labels = [
-        Action::BrowserAutoUnwrap,
-        Action::BrowserDetectUdim,
-        Action::BrowserTextureSize,
-        Action::BrowserBakeOnLoad,
-        Action::BrowserBakeQuality,
-        Action::BrowserBakeMatchNames,
-    ].map(|action| {
-        let row = control(
-            commands,
-            menu,
-            action,
-            Look::Regular,
-            Node {
-                width: percent(100),
-                height: px(29),
-                padding: UiRect::horizontal(px(9)),
-                ..self::row(4.0)
-            },
-        );
-        (row, text(commands, row, font_handle, "", 13.0, TEXT))
-    });
     let dialogues = primitive_creation::setup_dialogues(commands, menu, font_handle);
     let primitives = primitive_creation::setup(commands, menu, font_handle);
 
@@ -839,16 +816,9 @@ pub(super) fn setup(commands: &mut Commands, root: Entity, font_handle: &Handle<
             new_scene,
             new_image,
             import,
-            import_labels[0].0,
-            import_labels[1].0,
-            import_labels[2].0,
-            import_labels[3].0,
-            import_labels[4].0,
-            import_labels[5].0,
             dialogues.trigger,
             primitives.trigger,
         ],
-        import_labels,
         open,
         instance,
         open_icon,
@@ -1216,10 +1186,10 @@ pub(in crate::editor) fn update(
     mut inputs: Query<&mut EditableText>,
     mut last_name: Local<String>,
     redirects: Option<Res<crate::asset_paths::AssetRedirects>>,
-    (model_edit, image_viewer, mut prefs): (
+    (model_edit, image_viewer, prefs): (
         Res<ModelEditingState>,
         Option<Res<ImageViewer>>,
-        ResMut<UvState>,
+        Res<UvState>,
     ),
 ) {
     let allowed = editor.drawer && editor.pending.is_none() && !editor.hdri_library_open;
@@ -1489,24 +1459,6 @@ pub(in crate::editor) fn update(
                     work: Work::ImportModel(prefs.auto_unwrap()),
                 });
                 context.phase = Phase::Closed;
-            }
-            Action::BrowserAutoUnwrap | Action::BrowserDetectUdim
-            | Action::BrowserTextureSize | Action::BrowserBakeOnLoad
-            | Action::BrowserBakeQuality | Action::BrowserBakeMatchNames
-                if allowed && context.is_menu() && !context.file_menu() =>
-            {
-                let result = match action {
-                    Action::BrowserAutoUnwrap => prefs.cycle_auto_unwrap(),
-                    Action::BrowserDetectUdim => prefs.toggle_udim_import(),
-                    Action::BrowserTextureSize => prefs.cycle_texture_size(),
-                    Action::BrowserBakeOnLoad => prefs.toggle_bake_on_load(),
-                    Action::BrowserBakeQuality => prefs.cycle_bake_quality(),
-                    Action::BrowserBakeMatchNames => prefs.toggle_bake_match_names(),
-                    _ => unreachable!(),
-                };
-                if let Err(error) = result {
-                    editor.status = format!("Не удалось сохранить настройки импорта · {error}");
-                }
             }
             Action::BrowserConfirmPrimitive if allowed => {
                 let Some(kind) = context.phase.primitive() else {
@@ -1801,7 +1753,7 @@ fn is_glb(path: &std::path::Path) -> bool {
 pub(in crate::editor) fn refresh(
     mut commands: Commands,
     editor: Res<Editor>,
-    (browser, prefs): (Res<Browser>, Res<UvState>),
+    browser: Res<Browser>,
     mut context: ResMut<BrowserContext>,
     mut interface: ResMut<ContextUi>,
     browser_ui: Res<drawer::BrowserUi>,
@@ -1843,25 +1795,6 @@ pub(in crate::editor) fn refresh(
             } else {
                 Display::Flex
             };
-        }
-    }
-    if phase == Phase::Menu && !file_menu {
-        let bake = prefs.bake_defaults();
-        let names = [
-            format!("Авторазвёртка · {}", prefs.auto_unwrap().label()),
-            format!("Распознавать UDIM · {}", if prefs.detect_udim_on_import() { "Вкл." } else { "Выкл." }),
-            format!("Новые текстуры · {}²", prefs.texture_size_on_import()),
-            format!("Автозапекание · {}", if prefs.bake_on_load() { "Вкл." } else { "Выкл." }),
-            format!("Качество запекания · {}", bake.quality.label()),
-            format!("Имена high/low · {}", if bake.match_names { "Вкл." } else { "Выкл." }),
-        ];
-        for ((control, label), name) in interface.import_labels.into_iter().zip(names) {
-            if let Ok(mut text) = labels.get_mut(label)
-                && text.0 != name
-            {
-                commands.entity(control).insert(AccessibleLabel(name.clone()));
-                text.0 = name;
-            }
         }
     }
     for entity in [interface.open, interface.reveal] {

@@ -1183,7 +1183,11 @@ pub(in crate::editor) fn refresh(
     for (entity, value) in [
         (
             interface.help,
-            if viewer.edit.editing(editor.viewing_image) {
+            if let Some(keys) = model_transform::status_hint(&viewer)
+                .filter(|_| viewer.edit.editing(editor.viewing_image))
+            {
+                keys.into()
+            } else if viewer.edit.editing(editor.viewing_image) {
                 "Пробел — панорама · Ctrl+Z — отменить · Ctrl+S — сохранить".into()
             } else {
                 "← → — листать · Колесо — масштаб · Ctrl+W — закрыть вкладку".into()

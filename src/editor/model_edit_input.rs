@@ -38,6 +38,9 @@ pub(in crate::editor) struct Gesture {
     bevel: Option<bevel::Preview>,
     loop_cut: Option<loop_cut::Preview>,
     knife: Option<knife::Preview>,
+    /// The state undo returns to when it differs from `base` (bone
+    /// extrusion adds the bones before the move that shapes them).
+    before: Option<Snapshot>,
 }
 struct Extrusion {
     pivot: Vec3,
@@ -68,7 +71,19 @@ impl Gesture {
             bevel: None,
             loop_cut: None,
             knife: None,
+            before: None,
         }
+    }
+
+    pub(in crate::editor) fn with_origin(mut self, before: Snapshot) -> Self {
+        self.before = Some(before);
+        self
+    }
+
+    /// The undo state of the gesture: what cancelling restores and what a
+    /// confirmed gesture records.
+    pub(in crate::editor) fn origin(self) -> Snapshot {
+        self.before.unwrap_or(self.base)
     }
     pub(super) fn extrude(doc: &Document, model: usize, viewer: &Viewer) -> Option<Self> {
         let (region, edges) = extrusion_elements(doc)?;
@@ -117,7 +132,10 @@ impl Gesture {
     }
 
     pub(super) fn cancel_snapshot(mut self) -> Snapshot {
-        self.bevel.take().and_then(|preview| preview.previous).unwrap_or(self.base)
+        match self.bevel.take().and_then(|preview| preview.previous) {
+            Some(previous) => previous,
+            None => self.origin(),
+        }
     }
 
     pub(super) fn committed_bevel_state(&self) -> Option<&Snapshot> {
@@ -323,6 +341,45 @@ fn extrusion_motion(viewer: &Viewer, rect: Rect, pivot: Vec3, direction: Vec3) -
     } else {
         projected * pixels_per_unit
     }
+}
+
+pub(super) fn bevel_handle(doc: &Document, viewer: &Viewer, rect: Rect) -> Option<(Vec2, Vec2)> {
+    if doc.mode != Mode::Edit {
+        return None;
+    }
+    let pivot = doc.selection_center()?;
+    let center = project(viewer, rect, pivot)?;
+    if !rect.contains(center) {
+        return None;
+    }
+    let direction = bevel_screen_direction(doc, viewer, pivot)
+        .unwrap_or(Vec2::new(1.0, -1.0).normalize());
+    let safe = rect.inflate(-14.0);
+    // Point outward, away from the corner the bevel cuts. Only near the viewport
+    // border does the handle shorten or flip so it stays reachable.
+    [70.0, 46.0, -70.0]
+        .into_iter()
+        .map(|length| center + direction * length)
+        .find(|point| safe.contains(*point))
+        .map(|handle| (center, handle))
+}
+
+/// Screen direction of the outward bevel normal at the selection, or `None`
+/// when the normal points almost straight at or away from the camera.
+pub(super) fn bevel_screen_direction(doc: &Document, viewer: &Viewer, pivot: Vec3) -> Option<Vec2> {
+    let object = doc.active()?;
+    let local = bevel::bevel_normal(&object.geometry, &doc.selection)?;
+    // Normals transform with the inverse transpose under non-uniform scale.
+    let world = object
+        .transform
+        .to_matrix()
+        .inverse()
+        .transpose()
+        .transform_vector3(local)
+        .try_normalize()?;
+    let camera = view_pose(viewer);
+    let screen = extrusion_screen_direction(viewer, &camera, pivot, world);
+    (screen.length() > 0.12).then(|| screen.normalize())
 }
 
 pub(super) fn extrusion_handle(
@@ -532,7 +589,9 @@ pub(in crate::editor) fn input(
     let loop_cutting = state.gesture.as_ref().is_some_and(Gesture::is_loop_cutting);
     let knifing = state.gesture.as_ref().is_some_and(Gesture::is_knifing);
     let previewing = beveling || loop_cutting || knifing;
-    let cursor = window.cursor_position().or_else(|| previewing.then_some(rect.min - Vec2::ONE));
+    let cursor = window.cursor_position()
+        .or_else(|| state.gesture.as_ref().and_then(Gesture::bevel_drag_cursor))
+        .or_else(|| previewing.then_some(rect.min - Vec2::ONE));
     let Some(cursor) = cursor else {
         if mouse.just_released(MouseButton::Left)
             && state
@@ -610,6 +669,7 @@ pub(in crate::editor) fn input(
     }
     state.hover = if state.gesture.is_none()
         && !state.extrude_tool
+        && !state.bevel_tool
         && state.box_start.is_none()
         && rect.contains(cursor)
         && !keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
@@ -621,6 +681,15 @@ pub(in crate::editor) fn input(
     } else {
         None
     };
+    state.bone_hover = (doc.mode == Mode::Armature
+        && state.gesture.is_none()
+        && state.hover.is_none()
+        && state.box_start.is_none()
+        && rect.contains(cursor)
+        && !mouse.pressed(MouseButton::Right)
+        && !mouse.pressed(MouseButton::Middle))
+    .then(|| bones::pick(&doc, &viewer, rect, cursor))
+    .flatten();
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let ctrl = keys.any_pressed([
         KeyCode::ControlLeft,
@@ -947,12 +1016,13 @@ pub(in crate::editor) fn input(
             .then_some((state.influence, state.connected));
         if numeric_error {
             doc.objects = gesture.base.objects.clone();
+            doc.armature = gesture.base.armature.clone();
             doc.revision += 1;
         } else {
             doc.transform(&gesture.base, matrix, proportional);
         }
         if keys.just_pressed(KeyCode::Escape) || mouse.just_pressed(MouseButton::Right) {
-            doc.restore(gesture.base);
+            doc.restore(gesture.origin());
             state.status.clear();
         } else if keys.just_pressed(KeyCode::Enter)
             || (!initial && mouse.just_pressed(MouseButton::Left) && !gesture.drag)
@@ -963,10 +1033,10 @@ pub(in crate::editor) fn input(
                     "Введите корректное число; масштаб не может быть нулевым · Esc — отмена".into();
                 state.gesture = Some(gesture);
             } else if let Err(error) = doc.validate() {
-                doc.restore(gesture.base);
+                doc.restore(gesture.origin());
                 state.status = error;
             } else {
-                doc.checkpoint(gesture.base);
+                doc.checkpoint(gesture.origin());
                 state.status.clear();
             }
         } else {
@@ -985,7 +1055,7 @@ pub(in crate::editor) fn input(
         viewer.gesture = None;
     } else {
         text.clear();
-        let auto_select = state.extrude_tool || state.tool == Tool::Universal;
+        let auto_select = state.bevel_tool || state.extrude_tool || state.tool == Tool::Universal;
         if let Some(start) = state.box_start {
             if mouse.just_pressed(MouseButton::Right)
                 || mouse.just_pressed(MouseButton::Middle)
@@ -1059,7 +1129,16 @@ pub(in crate::editor) fn input(
                     state.bisect_start = Some(cursor);
                 }
             } else {
-                if state.extrude_tool
+                if state.bevel_tool
+                    && let Some((center, handle)) = bevel_handle(&doc, &viewer, rect)
+                    && handle.distance(cursor) <= 13.0
+                    && let Some(gesture) = Gesture::bevel_drag(
+                        &doc, index, cursor, (handle - center).normalize(),
+                    )
+                {
+                    state.gesture = Some(gesture);
+                    viewer.gesture = None;
+                } else if state.extrude_tool
                     && let Some((_, _, handle)) = extrusion_handle(&doc, &viewer, rect)
                     && handle.distance(cursor) <= 13.0
                     && let Some(mut gesture) = Gesture::extrude(&doc, index, &viewer)
@@ -1069,7 +1148,7 @@ pub(in crate::editor) fn input(
                     state.gesture = Some(gesture);
                     viewer.gesture = None;
                 } else {
-                    let frame = (!state.extrude_tool)
+                    let frame = (!state.extrude_tool && !state.bevel_tool)
                         .then(|| handles::Frame::new(&doc, &viewer, rect, state.local))
                         .flatten();
                     let hit = frame
@@ -1143,6 +1222,113 @@ mod tests {
         let motion = extrusion_motion(&viewer, rect, pivot, direction);
         assert!((motion * step).distance(after - before) < 0.01);
     }
+
+    fn bevel_cube(transform: Transform) -> Document {
+        use crate::editor::model_document::{Object, glb::Glb};
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/legacy/assets/models/block.glb");
+        let mut doc = Document::new(
+            Glb::load(&asset).unwrap(),
+            vec![Object {
+                id: 0,
+                source_node: None,
+                name: "Куб".into(),
+                geometry: crate::editor::model_mesh::tests::cube().into(),
+                transform,
+                materials: Vec::new(),
+                hidden: false,
+            }],
+        );
+        doc.mode = Mode::Edit;
+        doc
+    }
+
+    fn select(doc: &mut Document, kind: Element, items: &[usize]) {
+        doc.selection.clear();
+        doc.selection.kind = kind;
+        match kind {
+            Element::Vertex => doc.selection.vertices = items.iter().copied().collect(),
+            Element::Edge => {
+                doc.selection.edges =
+                    items.chunks(2).map(|pair| Edge::new(pair[0], pair[1])).collect()
+            }
+            Element::Face => doc.selection.faces = items.iter().copied().collect(),
+        }
+    }
+
+    fn normal(doc: &Document) -> Vec3 {
+        bevel::bevel_normal(&doc.active().unwrap().geometry, &doc.selection).unwrap()
+    }
+
+    #[test]
+    fn bevel_normal_bisects_the_faces_meeting_at_the_selection() {
+        let mut doc = bevel_cube(Transform::IDENTITY);
+        // Edge 2-6 joins the +X and +Y faces: the bevel cuts that corner.
+        select(&mut doc, Element::Edge, &[2, 6]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::new(1.0, 1.0, 0.0).normalize(), 1.0e-5));
+        // Edges 2-6 (+X/+Y) and 6-7 (+Y/+Z): each edge counts once.
+        select(&mut doc, Element::Edge, &[2, 6, 6, 7]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::new(1.0, 2.0, 1.0).normalize(), 1.0e-5));
+        // Vertex 6 is the (+1, +1, +1) corner.
+        select(&mut doc, Element::Vertex, &[6]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::ONE.normalize(), 1.0e-5));
+        // Two corners of the +Z face point up and out between them.
+        select(&mut doc, Element::Vertex, &[6, 7]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::new(0.0, 1.0, 1.0).normalize(), 1.0e-5));
+        select(&mut doc, Element::Face, &[1]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::Z, 1.0e-5));
+        // Opposite edges cancel out; the handle still gets a valid outward axis.
+        select(&mut doc, Element::Edge, &[2, 6, 0, 4]);
+        assert!(normal(&doc).abs_diff_eq(Vec3::new(-1.0, -1.0, 0.0).normalize(), 1.0e-5));
+    }
+
+    #[test]
+    fn bevel_handle_points_outward_along_the_projected_edge_normal() {
+        let rect = Rect::from_corners(Vec2::ZERO, Vec2::new(1000.0, 800.0));
+        let transforms = [
+            Transform::IDENTITY,
+            Transform::from_xyz(0.5, -0.25, 0.0)
+                .with_rotation(Quat::from_rotation_y(0.4))
+                .with_scale(Vec3::new(1.0, 2.0, 0.5)),
+        ];
+        let views = [(0.6, -0.4, false), (-0.5, -0.3, false), (0.3, 0.5, true)];
+        let selections: [(Element, &[usize]); 4] = [
+            (Element::Edge, &[2, 6]),
+            (Element::Edge, &[2, 6, 6, 7]),
+            (Element::Vertex, &[6]),
+            (Element::Vertex, &[6, 7]),
+        ];
+        for transform in transforms {
+            for (yaw, pitch, orthographic) in views {
+                let viewer = Viewer { yaw, pitch, orthographic, distance: 8.0, ..default() };
+                for (kind, items) in selections {
+                    let mut doc = bevel_cube(transform);
+                    select(&mut doc, kind, items);
+                    let (center, handle) = bevel_handle(&doc, &viewer, rect).unwrap();
+                    let pivot = doc.selection_center().unwrap();
+                    let world = transform
+                        .to_matrix()
+                        .inverse()
+                        .transpose()
+                        .transform_vector3(normal(&doc))
+                        .normalize();
+                    let outward = project(&viewer, rect, pivot + world * 0.01).unwrap()
+                        - project(&viewer, rect, pivot).unwrap();
+                    let direction = (handle - center).normalize();
+                    assert!(
+                        direction.dot(outward.normalize()) > 0.999,
+                        "{kind:?} {items:?} yaw {yaw}: {direction} vs {outward}",
+                    );
+                    // The handle points away from the solid, not along a face.
+                    assert!(world.dot(pivot - transform.translation) > 0.0);
+                    if transform == Transform::IDENTITY {
+                        let body = project(&viewer, rect, Vec3::ZERO).unwrap();
+                        assert!(direction.dot(body - center) < 0.0, "{kind:?} {items:?} yaw {yaw}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(in crate::editor) fn draw(
@@ -1170,14 +1356,8 @@ pub(in crate::editor) fn draw(
         return;
     };
     let pose = view_pose(&viewer);
-    macro_rules! line {
-        ($a:expr,$b:expr,$c:expr) => {{
-            if state.xray {
-                overlay.line($a, $b, $c);
-            } else {
-                depth.line($a, $b, $c);
-            }
-        }};
+    if doc.mode == Mode::Armature {
+        bones::draw(doc, state.bone_hover, state.gesture.is_some(), &viewer, rect, &mut overlay);
     }
     macro_rules! selected_line {
         ($a:expr, $b:expr) => {{
@@ -1186,10 +1366,6 @@ pub(in crate::editor) fn draw(
                 selected_xray.line(a, b, selection::SELECTED);
             } else {
                 selected_depth.line(a, b, selection::SELECTED);
-            }
-            if let Some([a1, b1, a2, b2]) = selection::edge_border(&viewer, rect, &pose, a, b) {
-                line!(a1, b1, selection::BORDER);
-                line!(a2, b2, selection::BORDER);
             }
         }};
     }
@@ -1273,7 +1449,16 @@ pub(in crate::editor) fn draw(
             }
         }
     }
+    if state.bevel_tool
+        && state.gesture.is_none()
+        && state.box_start.is_none()
+        && let Some((center, handle)) = bevel_handle(doc, &viewer, rect)
+    {
+        let hot = window.cursor_position().is_some_and(|point| point.distance(handle) <= 13.0);
+        bevel::draw_handle(&viewer, rect, center, handle, hot, &mut overlay);
+    }
     if !state.extrude_tool
+        && !state.bevel_tool
         && !state.gesture.as_ref().is_some_and(|g| g.is_extruding() || g.is_preview_tool())
         && let Some(mut frame) = handles::Frame::new(doc, &viewer, rect, state.local)
     {

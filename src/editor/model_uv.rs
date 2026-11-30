@@ -56,6 +56,41 @@ pub(in crate::editor) enum UvAction {
     ZoomOut,
     Quality(usize),
     DetectUdim,
+    Import(ImportSetting),
+}
+
+/// Import preferences for the next externally opened model, edited in the UV inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::editor) enum ImportSetting {
+    AutoUnwrap,
+    TextureSize,
+    BakeOnLoad,
+    BakeQuality,
+    BakeMatchNames,
+}
+impl ImportSetting {
+    pub(in crate::editor) const ALL: [Self; 5] =
+        [Self::AutoUnwrap, Self::TextureSize, Self::BakeOnLoad, Self::BakeQuality, Self::BakeMatchNames];
+
+    pub(in crate::editor) fn title(self) -> &'static str {
+        match self {
+            Self::AutoUnwrap => "Авторазвёртка",
+            Self::TextureSize => "Новые текстуры",
+            Self::BakeOnLoad => "Автозапекание",
+            Self::BakeQuality => "Качество запекания",
+            Self::BakeMatchNames => "Имена high/low",
+        }
+    }
+
+    pub(in crate::editor) fn hint(self) -> &'static str {
+        match self {
+            Self::AutoUnwrap => "Авторазвёртка для редактируемого импорта OBJ и FBX: строить только недостающие UV, строить для всех наборов или требовать готовые UV.",
+            Self::TextureSize => "Разрешение новых наборов текстур при открытии модели. Сохранённые наборы используют своё разрешение.",
+            Self::BakeOnLoad => "Подготовить карты видимых наборов при первом входе в режим рисования. Сохранённые карты используются повторно.",
+            Self::BakeQuality => "Качество ручного и автоматического запекания для моделей без записанных настроек. Нажмите, чтобы выбрать следующий вариант.",
+            Self::BakeMatchNames => "Для новых моделей сопоставлять детали high-poly и low-poly по именам с учётом окончаний _high и _low.",
+        }
+    }
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -318,8 +353,27 @@ impl UvState {
         self.import.auto_unwrap
     }
 
-    pub(in crate::editor) fn toggle_udim_import(&mut self) -> std::io::Result<()> {
-        self.import.toggle_udim()
+    /// Advances one import preference to its next value and persists it.
+    pub(in crate::editor) fn change_import(&mut self, setting: ImportSetting) -> std::io::Result<()> {
+        match setting {
+            ImportSetting::AutoUnwrap => self.cycle_auto_unwrap(),
+            ImportSetting::TextureSize => self.cycle_texture_size(),
+            ImportSetting::BakeOnLoad => self.toggle_bake_on_load(),
+            ImportSetting::BakeQuality => self.cycle_bake_quality(),
+            ImportSetting::BakeMatchNames => self.toggle_bake_match_names(),
+        }
+    }
+
+    /// Current value of an import preference as shown on its button.
+    pub(in crate::editor) fn import_label(&self, setting: ImportSetting) -> String {
+        let on = |value: bool| if value { "Вкл." } else { "Выкл." }.to_owned();
+        match setting {
+            ImportSetting::AutoUnwrap => self.auto_unwrap().label().to_owned(),
+            ImportSetting::TextureSize => format!("{}²", self.texture_size_on_import()),
+            ImportSetting::BakeOnLoad => on(self.bake_on_load()),
+            ImportSetting::BakeQuality => self.bake_defaults().quality.label().to_owned(),
+            ImportSetting::BakeMatchNames => on(self.bake_defaults().match_names),
+        }
     }
 
     pub(in crate::editor) fn cycle_auto_unwrap(&mut self) -> std::io::Result<()> {
@@ -413,7 +467,7 @@ impl UvState {
             && self.proposal.is_none()
             && state.saving.is_none();
         match action {
-            UvAction::DetectUdim => doc.is_some(),
+            UvAction::DetectUdim | UvAction::Import(_) => doc.is_some(),
             UvAction::Accept | UvAction::Dismiss => self.proposal.is_some() && self.job.is_none(),
             UvAction::Brush | UvAction::Suggest => free && !self.comparing,
             UvAction::ClearMask => {
@@ -794,6 +848,11 @@ fn actions(
             UvAction::Quality(q) => uv.quality = q.min(2),
             UvAction::DetectUdim => {
                 if let Err(error) = uv.import.toggle_udim() {
+                    uv.error = format!("Не удалось сохранить настройку импорта · {error}");
+                }
+            }
+            UvAction::Import(setting) => {
+                if let Err(error) = uv.change_import(setting) {
                     uv.error = format!("Не удалось сохранить настройку импорта · {error}");
                 }
             }

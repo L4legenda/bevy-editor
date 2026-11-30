@@ -203,7 +203,9 @@ impl Browser {
                 } else if kind.is_file() {
                     if path
                         .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pcraft"))
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("pcraft") || ext.eq_ignore_ascii_case("editdata")
+                        })
                     {
                         continue;
                     }
@@ -945,6 +947,8 @@ mod tests {
             "notes/material_settings.json",
             "LICENSE",
             "props/blue_block.glb",
+            "props/blue_block.editdata",
+            "props/other.EDITDATA",
         ] {
             files.file(path);
         }
@@ -986,6 +990,8 @@ mod tests {
             [Entry::Image(_)]
         ));
         browser.set_search("pcraft".into());
+        assert!(browser.entries(&project.catalog).is_empty());
+        browser.set_search("editdata".into());
         assert!(browser.entries(&project.catalog).is_empty());
         browser.set_search("material_settings.json".into());
         assert!(matches!(

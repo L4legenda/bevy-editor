@@ -1871,6 +1871,13 @@ fn wait_for_pose(app: &mut App, ready: &dyn Fn(&World) -> bool) {
 }
 
 fn pose_fixture(folder: &std::path::Path) -> (App, Entity, Handle<Image>, usize, PathBuf) {
+    pose_fixture_with(folder, "characters/superhero_male.glb")
+}
+
+fn pose_fixture_with(
+    folder: &std::path::Path,
+    asset: &str,
+) -> (App, Entity, Handle<Image>, usize, PathBuf) {
     use crate::editor::selection_outline::render_tests::frame;
     let project = crate::project_manager::create_test_project(folder).unwrap();
     let source = project.asset_root.join("pose-canvas.png");
@@ -1894,7 +1901,7 @@ fn pose_fixture(folder: &std::path::Path) -> (App, Entity, Handle<Image>, usize,
         .project
         .catalog
         .iter()
-        .position(|item| item.asset == "characters/superhero_male.glb")
+        .position(|item| item.asset == asset)
         .unwrap();
     let scan_revision = app.world().resource::<Browser>().scan_revision;
     app.world_mut().write_message(Action::DropModelReference {
@@ -1929,6 +1936,226 @@ fn pose_joint(world: &World, tab: usize, canvas: Rect, name: &str) -> Vec2 {
         canvas,
         name,
     )
+}
+
+#[test]
+#[ignore = "requires GPU adapter; captures the pose overlay for visual review"]
+fn gpu_pose_overlay_screenshot() {
+    use crate::editor::selection_outline::render_tests::frame;
+    use bevy::input::ButtonState;
+    use lighting_ui_render::{mouse, move_pointer};
+
+    let folder = tempfile::tempdir().unwrap();
+    let (mut app, window, output, tab, _) =
+        pose_fixture_with(folder.path(), "characters/superhero_female.glb");
+    frame(&mut app);
+    click_action(&mut app, window, |action| {
+        matches!(action, Action::ImageEdit(edit::EditAction::ModelPose))
+    });
+    let canvas = pose_canvas_rect(&mut app);
+    let save = |app: &mut App, name: &str| {
+        for _ in 0..4 {
+            frame(app);
+        }
+        let capture = model_target_pixels(app, &output);
+        let size = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(&output)
+            .unwrap()
+            .size();
+        image::save_buffer(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/{name}.png")),
+            capture.as_slice(),
+            size.x,
+            size.y,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    };
+    move_pointer(&mut app, window, canvas.min + Vec2::splat(4.0));
+    save(&mut app, "pose-overlay-idle");
+    let elbow = pose_joint(app.world(), tab, canvas, "lowerarm_l");
+    move_pointer(&mut app, window, elbow);
+    mouse(&mut app, window, ButtonState::Pressed);
+    mouse(&mut app, window, ButtonState::Released);
+    let hip = pose_joint(app.world(), tab, canvas, "thigh_r");
+    move_pointer(&mut app, window, hip);
+    save(&mut app, "pose-overlay-selected");
+
+    // Selecting a wrist opens its fingers.
+    let wrist = pose_joint(app.world(), tab, canvas, "hand_l");
+    move_pointer(&mut app, window, wrist);
+    mouse(&mut app, window, ButtonState::Pressed);
+    mouse(&mut app, window, ButtonState::Released);
+    save(&mut app, "pose-overlay-hand");
+
+    // A preset is one undoable step, and mirroring swaps the sides.
+    use crate::editor::image_reference::rig::Preset;
+    let joints = |world: &World| {
+        world
+            .resource::<ImageViewer>()
+            .edit
+            .model_reference(Some(tab))
+            .unwrap()
+            .joints
+    };
+    let settled = |world: &World| {
+        world
+            .resource::<ImageViewer>()
+            .edit
+            .model_reference(Some(tab))
+            .is_some_and(|model| model.pending_frame.is_none())
+    };
+    click_action(&mut app, window, |action| {
+        matches!(
+            action,
+            Action::ImageEdit(edit::EditAction::ModelPoseEdit(edit::PoseEdit::Preset(
+                Preset::Walk
+            )))
+        )
+    });
+    wait_for_pose(&mut app, &|world| !joints(world).is_empty() && settled(world));
+    let walk = joints(app.world());
+    move_pointer(&mut app, window, canvas.min + Vec2::splat(4.0));
+    save(&mut app, "pose-overlay-walk");
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::ModelPoseEdit(
+            edit::PoseEdit::Mirror,
+        )));
+    wait_for_pose(&mut app, &|world| joints(world) != walk && settled(world));
+    let mirrored = joints(app.world());
+    assert_eq!(mirrored.len(), walk.len());
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::Undo));
+    wait_for_pose(&mut app, &|world| joints(world) == walk && settled(world));
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::Undo));
+    wait_for_pose(&mut app, &|world| joints(world).is_empty() && settled(world));
+}
+
+#[test]
+#[ignore = "requires GPU adapter; drags the torso and head handles of a skinned character"]
+fn gpu_torso_and_head_handles_bend_the_spine_and_neck() {
+    use crate::editor::selection_outline::render_tests::frame;
+    use bevy::input::ButtonState;
+    use lighting_ui_render::{mouse, move_pointer};
+
+    let folder = tempfile::tempdir().unwrap();
+    let (mut app, window, output, tab, _) =
+        pose_fixture_with(folder.path(), "characters/superhero_female.glb");
+    frame(&mut app);
+    click_action(&mut app, window, |action| {
+        matches!(action, Action::ImageEdit(edit::EditAction::ModelPose))
+    });
+    let canvas = pose_canvas_rect(&mut app);
+    let joints = |world: &World| {
+        world
+            .resource::<ImageViewer>()
+            .edit
+            .model_reference(Some(tab))
+            .unwrap()
+            .joints
+    };
+    let settled = |world: &World| {
+        world
+            .resource::<ImageViewer>()
+            .edit
+            .model_reference(Some(tab))
+            .is_some_and(|model| model.pending_frame.is_none())
+    };
+    let posed = |world: &World, name: &str| {
+        joints(world)
+            .keys()
+            .any(|key| key.ends_with(&format!(":{name}")))
+    };
+    let drag = |app: &mut App, from: Vec2, to: Vec2, save: Option<&str>| {
+        move_pointer(app, window, from);
+        mouse(app, window, ButtonState::Pressed);
+        move_pointer(app, window, (from + to) * 0.5);
+        move_pointer(app, window, to);
+        for _ in 0..6 {
+            frame(app);
+        }
+        if let Some(name) = save {
+            let capture = model_target_pixels(app, &output);
+            let size = app
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&output)
+                .unwrap()
+                .size();
+            image::save_buffer(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("target/{name}.png")),
+                capture.as_slice(),
+                size.x,
+                size.y,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        mouse(app, window, ButtonState::Released);
+    };
+
+    // The chest leans the whole spine; the head rides along upright.
+    let chest = pose_joint(app.world(), tab, canvas, "spine_03");
+    let head = pose_joint(app.world(), tab, canvas, "Head");
+    drag(&mut app, chest, chest + Vec2::new(45., 12.), Some("pose-trunk-chest"));
+    wait_for_pose(&mut app, &|world| posed(world, "spine_01") && settled(world));
+    for name in ["spine_01", "spine_02", "spine_03", "neck_01"] {
+        assert!(posed(app.world(), name), "{name} did not bend");
+    }
+    assert!(!posed(app.world(), "Head"));
+    let leaned = pose_joint(app.world(), tab, canvas, "Head");
+    assert!(leaned.x - head.x > 15., "{head:?} → {leaned:?}");
+    let after_chest = joints(app.world());
+
+    // The head tilts with its neck, and one undo restores the leaning torso.
+    let start = pose_joint(app.world(), tab, canvas, "Head");
+    drag(&mut app, start, start + Vec2::new(-30., 8.), Some("pose-trunk-head"));
+    wait_for_pose(&mut app, &|world| joints(world) != after_chest && settled(world));
+    let tilted = joints(app.world());
+    assert_ne!(tilted.iter().find(|(k, _)| k.ends_with(":Head")), None);
+    let spine = |pose: &crate::editor::image_reference::rig::Rotations| {
+        pose.iter()
+            .filter(|(k, _)| k.rsplit(':').next().unwrap().starts_with("spine_"))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spine(&tilted), spine(&after_chest), "the head drag left the spine alone");
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::Undo));
+    wait_for_pose(&mut app, &|world| joints(world) == after_chest && settled(world));
+
+    // The hips carry the whole body down into a crouch; the feet stay put.
+    let root = |world: &World| {
+        world
+            .resource::<ImageViewer>()
+            .edit
+            .model_reference(Some(tab))
+            .unwrap()
+            .pose
+    };
+    let before_root = root(app.world());
+    let feet = ["foot_l", "foot_r"].map(|f| pose_joint(app.world(), tab, canvas, f));
+    let hips = pose_joint(app.world(), tab, canvas, "pelvis");
+    drag(&mut app, hips, hips + Vec2::new(0., 35.), Some("pose-trunk-hips"));
+    wait_for_pose(&mut app, &|world| root(world) != before_root && settled(world));
+    let lowered = pose_joint(app.world(), tab, canvas, "pelvis");
+    assert!((lowered - hips - Vec2::new(0., 35.)).length() < 3., "{hips:?} → {lowered:?}");
+    for (name, start) in ["foot_l", "foot_r"].into_iter().zip(feet) {
+        let now = pose_joint(app.world(), tab, canvas, name);
+        assert!(now.distance(start) < 2., "{name} slid: {start:?} → {now:?}");
+    }
+    for name in ["thigh_l", "calf_l", "thigh_r", "calf_r"] {
+        assert!(posed(app.world(), name), "{name} did not bend");
+    }
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::Undo));
+    wait_for_pose(&mut app, &|world| {
+        joints(world) == after_chest && root(world) == before_root && settled(world)
+    });
 }
 
 #[test]
@@ -2392,9 +2619,8 @@ fn gpu_reference_pose_survives_undo_and_save() {
         .as_deref()
         .unwrap();
     assert_eq!(ModelReference::from_xmp(packet).unwrap().joints, posed);
-    click_action(&mut app, window, |action| {
-        matches!(action, Action::ImageEdit(edit::EditAction::ModelPoseReset))
-    });
+    app.world_mut()
+        .write_message(Action::ImageEdit(edit::EditAction::ModelPoseReset));
     wait_for_pose(&mut app, &|world| {
         world
             .resource::<ImageViewer>()

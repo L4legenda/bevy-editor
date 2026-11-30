@@ -1043,12 +1043,6 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel
-                | Action::BrowserAutoUnwrap
-                | Action::BrowserDetectUdim
-                | Action::BrowserTextureSize
-                | Action::BrowserBakeOnLoad
-                | Action::BrowserBakeQuality
-                | Action::BrowserBakeMatchNames
                 | Action::BrowserCreateScene
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu
@@ -1104,12 +1098,6 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
         | Action::BrowserNewImage
         | Action::BrowserNewScene
         | Action::BrowserImportModel
-        | Action::BrowserAutoUnwrap
-        | Action::BrowserDetectUdim
-        | Action::BrowserTextureSize
-        | Action::BrowserBakeOnLoad
-        | Action::BrowserBakeQuality
-        | Action::BrowserBakeMatchNames
         | Action::BrowserOpenEntry
         | Action::BrowserRevealEntry
         | Action::BrowserInstanceScene
@@ -2172,18 +2160,15 @@ pub(super) fn refresh(
         set_label(interface.selected, "Выберите объект или камеру", MUTED);
         set_label(interface.kind, "В 3D-виде или в дереве сцены", MUTED);
     }
-    let painting = model_edit.is_some_and(|state| {
-        state.mode(editor.viewing_model) == crate::editor::model_document::Mode::Paint
-    });
-    let top = if painting
-        || editor.generation.active
-        || editor.viewing_image.is_some()
-        || editor.narrative.active.is_some()
-    {
-        IMAGE_TOP
-    } else {
-        TOP
-    };
+    use crate::editor::model_document::Mode;
+    let model_mode = model_edit.map(|state| state.mode(editor.viewing_model));
+    let painting = model_mode == Some(Mode::Paint);
+    let compact_model_tools = painting || model_mode == Some(Mode::Uv);
+    let show_tools = !compact_model_tools
+        && !editor.generation.active
+        && editor.viewing_image.is_none()
+        && editor.narrative.active.is_none();
+    let top = if show_tools { TOP } else { IMAGE_TOP };
     if let Ok(mut toolbar) = panes.get_mut(interface.toolbar) {
         toolbar.height = px(top);
     }
@@ -2191,13 +2176,7 @@ pub(super) fn refresh(
         body.top = px(top);
     }
     for (entity, shown) in [
-        (
-            interface.tool_bar,
-            !painting
-                && !editor.generation.active
-                && editor.viewing_image.is_none()
-                && editor.narrative.active.is_none(),
-        ),
+        (interface.tool_bar, show_tools),
         (
             interface.scene_image,
             !editor.generation.active

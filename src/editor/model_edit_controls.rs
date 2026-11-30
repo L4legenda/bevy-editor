@@ -18,7 +18,12 @@ pub(in crate::editor) enum Field {
     MaterialColor,
     MaterialRoughness,
     MaterialMetallic,
+    BoneName,
+    BoneHead(usize),
+    BoneTail(usize),
 }
+#[path = "model_bones_ui.rs"]
+mod bones_ui;
 #[derive(Component)]
 pub(in crate::editor) struct Group(bool);
 struct Draft {
@@ -46,6 +51,7 @@ pub(in crate::editor) struct Ui {
     stamp: Option<(usize, u64)>,
     bound: Option<usize>,
     draft: Option<Draft>,
+    bones: bones_ui::Pane,
 }
 
 fn action(a: EditAction) -> Action {
@@ -83,7 +89,7 @@ pub(in crate::editor::ui) fn geometry_toolbar(commands: &mut Commands, parent: E
         (
             icons::Glyph::Bevel,
             "Фаска (Bevel) · Ctrl+B",
-            EditAction::BeginBevel { vertices: false },
+            EditAction::BevelTool,
         ),
         (
             icons::Glyph::LoopCut,
@@ -131,6 +137,11 @@ fn entry_input(
     let accessible = if let Field::Transform(index) = field {
         let group = ["Позиция", "Поворот", "Масштаб"][index / 3];
         format!("Модель: {group} {label}")
+    } else if let Field::BoneHead(_) | Field::BoneTail(_) = field {
+        let group = if matches!(field, Field::BoneHead(_)) { "Голова кости" } else { "Хвост кости" };
+        format!("Модель: {group} {label}")
+    } else if field == Field::BoneName {
+        "Модель: Имя кости".into()
     } else {
         format!("Модель: {label}")
     };
@@ -165,7 +176,10 @@ fn entry_input(
         ))
         .id();
     let number = match field {
-        Field::Name | Field::MaterialName | Field::MaterialColor => None,
+        Field::Name | Field::MaterialName | Field::MaterialColor | Field::BoneName => None,
+        Field::BoneHead(_) | Field::BoneTail(_) => {
+            Some(crate::editor::ui::Number::decimal(-1.0e6, 1.0e6, 0.01, 4))
+        }
         Field::Amount => Some(crate::editor::ui::Number::decimal(0.0001, 1.0e6, 0.01, 4)),
         Field::SlidePercent => Some(crate::editor::ui::Number::decimal(0.1, 99.0, 1.0, 1)),
         Field::MaterialRoughness | Field::MaterialMetallic => {
@@ -255,6 +269,18 @@ pub(in crate::editor::ui::model_viewer) fn setup(
         &interface.font,
         "Рисование",
         EditAction::Mode(Mode::Paint),
+    );
+    let bones_mode = control(
+        &mut commands,
+        menu,
+        &interface.font,
+        "Кости",
+        EditAction::Mode(Mode::Armature),
+    );
+    control_hints::attach(
+        &mut commands,
+        bones_mode,
+        "Скелет модели, как Edit Mode арматуры в Blender: E — выдавить, G/R/S — двигать суставы.",
     );
     let elements = surface(
         &mut commands,
@@ -839,7 +865,9 @@ pub(in crate::editor::ui::model_viewer) fn setup(
         "Показать · Alt+H",
         EditAction::Reveal,
     );
+    let bones = bones_ui::setup(&mut commands, interface.inspector, &interface.font);
     commands.insert_resource(Ui {
+        bones,
         toolbar,
         panel,
         bevel_panel,
@@ -856,6 +884,10 @@ pub(in crate::editor::ui::model_viewer) fn setup(
     });
 }
 
+fn active_bone(doc: &Document) -> Option<usize> {
+    doc.bones.active.filter(|&bone| bone < doc.armature.bones.len())
+}
+
 fn value(doc: &Document, field: Field) -> String {
     match field {
         Field::Name => doc.active().map_or(String::new(), |o| o.name.clone()),
@@ -870,6 +902,12 @@ fn value(doc: &Document, field: Field) -> String {
         }
         Field::MaterialRoughness => format!("{:.2}", doc.material_draft.roughness),
         Field::MaterialMetallic => format!("{:.2}", doc.material_draft.metallic),
+        Field::BoneName => active_bone(doc).map_or(String::new(), |bone| doc.armature.bones[bone].name.clone()),
+        Field::BoneHead(axis) | Field::BoneTail(axis) => active_bone(doc).map_or(String::new(), |bone| {
+            let data = &doc.armature.bones[bone];
+            let v = if matches!(field, Field::BoneHead(_)) { data.head } else { data.tail }[axis];
+            format!("{:.4}", if v.abs() < 0.00005 { 0.0 } else { v })
+        }),
         Field::Transform(index) => {
             let v = if doc.mode == Mode::Edit {
                 doc.selection_center().map_or(0.0, |v| v[index % 3])
@@ -917,8 +955,14 @@ pub(in crate::editor) fn fields(
                     if typed != draft.text {
                         draft.text = typed.clone();
                         doc.objects = draft.before.objects.clone();
+                        doc.armature = draft.before.armature.clone();
                         let result = (|| {
-                            if matches!(draft.field, Field::Name | Field::MaterialName) {
+                            if draft.field == Field::BoneName {
+                                let bone = active_bone(doc).ok_or("Нет активной кости")?;
+                                let mut armature = (*doc.armature).clone();
+                                armature.rename(bone, &typed)?;
+                                doc.armature = Arc::new(armature);
+                            } else if matches!(draft.field, Field::Name | Field::MaterialName) {
                                 let name = typed.trim();
                                 if name.is_empty() || name.len() > 256 {
                                     return Err("Имя должно содержать от 1 до 256 символов".into());
@@ -940,6 +984,20 @@ pub(in crate::editor) fn fields(
                                     .filter(|v| v.is_finite())
                                     .ok_or("Введите корректное число")?;
                                 match draft.field {
+                                    Field::BoneHead(axis) | Field::BoneTail(axis) => {
+                                        let bone = active_bone(doc).ok_or("Нет активной кости")?;
+                                        let end = if matches!(draft.field, Field::BoneHead(_)) {
+                                            document::armature::End::Head
+                                        } else {
+                                            document::armature::End::Tail
+                                        };
+                                        let point = document::armature::Point { bone, end };
+                                        let mut armature = (*doc.armature).clone();
+                                        let mut position = armature.position(armature.canonical(point));
+                                        position[axis] = number;
+                                        armature.set_point(point, position, doc.bone_mirror);
+                                        doc.armature = Arc::new(armature);
+                                    }
                                     Field::Amount => {
                                         if number <= 0.0 {
                                             return Err("Шаг должен быть больше нуля".into());
@@ -1090,7 +1148,7 @@ pub(in crate::editor) fn refresh(
     for (entity, show) in [
         (
             ui.panel,
-            showing && !beveling && !loop_cutting && !doc.is_some_and(|d| matches!(d.mode, Mode::Uv | Mode::Paint)),
+            showing && !beveling && !loop_cutting && !doc.is_some_and(|d| matches!(d.mode, Mode::Uv | Mode::Paint | Mode::Armature)),
         ),
         (ui.bevel_panel, showing && beveling),
         (ui.loop_cut_panel, showing && loop_cutting),
@@ -1130,6 +1188,8 @@ pub(in crate::editor) fn refresh(
                         "Рисование"
                     } else if doc.is_some_and(|d| d.mode == Mode::Uv) {
                         "UV-развёртка"
+                    } else if doc.is_some_and(|d| d.mode == Mode::Armature) {
+                        "Кости"
                     } else if editing {
                         "Редактирование"
                     } else {
@@ -1202,6 +1262,8 @@ pub(in crate::editor) fn refresh(
         if let Ok((mut text, _)) = labels.get_mut(interface.kind) {
             text.0 = if editing {
                 "Редактирование сетки"
+            } else if doc.mode == Mode::Armature {
+                "Кости · скелет модели"
             } else {
                 "Объект · редактирование модели"
             }
@@ -1214,6 +1276,15 @@ pub(in crate::editor) fn refresh(
         }
     }
     // These panes are deliberately independent of the scene inspector's controls.
+    bones_ui::refresh(
+        &mut commands,
+        &mut ui.bones,
+        &interface.font,
+        index.zip(doc),
+        showing,
+        &mut nodes,
+        &mut labels,
+    );
 
     let material_stamp = doc.zip(index).filter(|_| showing && editing).map(|(doc, index)| {
         let choices = doc.objects.iter().flat_map(|object| {

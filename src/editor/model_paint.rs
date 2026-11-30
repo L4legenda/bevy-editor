@@ -1163,7 +1163,7 @@ impl Default for Session {
             history_limit: editing::recovery::DEFAULT_UNDO_STEPS,
             tool: PaintTool::Brush,
             panel: Panel::Layers,
-            view: View::Split,
+            view: View::Three,
             category: Category::Materials,
             graph_node: None,
             graph_pasted: None,

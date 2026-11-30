@@ -561,7 +561,11 @@ impl Glb {
             if update_transform && !uses_trs && targets_node(&root, node) {
                 return Err("Преобразование анимированного узла нельзя сохранить без потери анимации".into());
             }
-            let protected = game && deformed_mesh(&root, node);
+            // Skin weights are carried by the geometry, so only a skin without them is at risk.
+            let skin_lost = !root["nodes"][node]["skin"].is_null()
+                && object.geometry.vertex_skins().is_none()
+                && !object.geometry.faces.is_empty();
+            let protected = game && (morphed_mesh(&root, node) || skin_lost);
             let node_value = &mut root["nodes"][node];
             let map = node_value.as_object_mut().ok_or("Некорректный узел GLB")?;
             if let Some(edits) = cage_edits {
@@ -606,6 +610,9 @@ impl Glb {
             if protected {
                 return Err("Правки этой сетки несовместимы с сохранением скелета или морф-целей".into());
             }
+            if skin_lost && let Some(map) = root["nodes"][node].as_object_mut() {
+                map.remove("skin");
+            }
             let mut primitives = Vec::new();
             let mut topology = Vec::new();
             for (slot, mut buffers) in object.geometry.buffers() {
@@ -649,6 +656,11 @@ impl Glb {
                     extensions.remove("KHR_draco_mesh_compression");
                 }
                 map.insert("attributes".into(),json!({"POSITION":position,"NORMAL":normal,"TEXCOORD_0":uv,"TEXCOORD_1":uv1,"COLOR_0":colors}));
+                if !buffers.skins.is_empty() && !root["nodes"][node]["skin"].is_null() {
+                    let (joints, weights) = append_skin(&mut root, &mut bin, &buffers.skins);
+                    map.get_mut("attributes").unwrap()["JOINTS_0"] = json!(joints);
+                    map.get_mut("attributes").unwrap()["WEIGHTS_0"] = json!(weights);
+                }
                 map.insert("indices".into(), json!(indices));
                 map.insert("mode".into(), json!(4));
                 primitives.push(primitive);
@@ -812,6 +824,36 @@ fn targets_node(root: &Value, node: usize) -> bool {
     root["animations"].as_array().into_iter().flatten()
         .flat_map(|animation| animation["channels"].as_array().into_iter().flatten())
         .any(|channel| channel["target"]["node"].as_u64() == Some(node as u64))
+}
+
+fn morphed_mesh(root: &Value, node: usize) -> bool {
+    root["nodes"][node]["mesh"].as_u64().is_some_and(|mesh| {
+        root["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten()
+            .any(|primitive| !primitive["targets"].is_null())
+    })
+}
+
+/// Writes `JOINTS_0` (unsigned short) and `WEIGHTS_0` accessors for one primitive.
+fn append_skin(
+    root: &mut Value,
+    bin: &mut Vec<u8>,
+    skins: &[crate::editor::model_mesh::SkinWeights],
+) -> (usize, usize) {
+    align(bin, 0);
+    let start = bin.len();
+    for skin in skins {
+        for joint in skin.joints {
+            bin.extend_from_slice(&joint.to_le_bytes());
+        }
+    }
+    let view = append_view(root, start, bin.len() - start, 34962);
+    let joints = append_accessor(
+        root,
+        json!({"bufferView":view,"componentType":5123,"count":skins.len(),"type":"VEC4"}),
+    );
+    let weights: Vec<[f32; 4]> = skins.iter().map(|skin| skin.weights).collect();
+    let weights = append_vec::<4>(root, bin, &weights, "VEC4", false);
+    (joints, weights)
 }
 
 fn deformed_mesh(root: &Value, node: usize) -> bool {

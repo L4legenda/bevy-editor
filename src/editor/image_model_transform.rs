@@ -3,7 +3,7 @@ use super::*;
 use crate::editor::image_reference::{
     ModelReference, ModelView, ReferencePose, ReferenceRender,
     live::{CameraImage, RasterFrame, Shot},
-    rig::{Effector, Reach, Rig, Rotations},
+    rig::{Bend, Effector, Part, Reach, Rig, Rotations, Side, Trunk, clamp_offset},
 };
 use photocraft_doc::{DocId, LayerId};
 use std::sync::Arc;
@@ -22,6 +22,15 @@ const MOVE_AXES: [Vec2; 2] = [Vec2::X, Vec2::NEG_Y];
 const FREE: usize = 3;
 const FREE_RADIUS: f32 = 82.0;
 const HIGHLIGHT: Color = Color::srgb(1.0, 0.81, 0.38);
+/// Joint colours follow the character's own sides, as in most posing tools.
+const LEFT: Color = Color::srgb(0.30, 0.62, 1.0);
+const RIGHT: Color = Color::srgb(1.0, 0.47, 0.36);
+const CENTER: Color = Color::srgb(0.95, 0.95, 0.97);
+/// Torso and head controls, which act on the middle of the body.
+const TRUNK: Color = Color::srgb(0.72, 0.56, 1.0);
+const OUTLINE: Color = Color::srgb(0.08, 0.09, 0.12);
+/// Fingers and toes open once their spread on screen is this wide.
+const DIGIT_REVEAL: f32 = 60.0;
 
 fn coordinates(vector: Vec2, u: Vec2, v: Vec2) -> Option<Vec2> {
     let determinant = u.perp_dot(v);
@@ -50,15 +59,59 @@ impl Binding {
 pub(super) struct BoneSelection {
     bound: Binding,
     joint: String,
+    /// The joint has a partner on the other side of the body.
+    paired: bool,
 }
 
 struct BoneHandle<'a> {
     key: &'a str,
+    /// The rig's own name, used by tests to find a joint.
+    #[cfg_attr(not(test), allow(dead_code))]
     name: &'a str,
+    label: String,
+    part: Part,
+    side: Side,
+    /// Displayed parent, for drawing bones.
+    parent: Option<usize>,
+    /// The wrist or ankle a finger or toe folds into.
+    owner: Option<usize>,
     center: Vec2,
     depth: f32,
     basis: Quat,
     effector: Option<Effector>,
+    trunk: Option<Trunk>,
+}
+
+impl BoneHandle<'_> {
+    /// Drag handles move a whole chain; plain joints only select.
+    fn is_handle(&self) -> bool {
+        self.effector.is_some() || self.trunk.is_some()
+    }
+}
+
+fn side_color(side: Side) -> Color {
+    match side {
+        Side::Left => LEFT,
+        Side::Right => RIGHT,
+        Side::Center => CENTER,
+    }
+}
+
+/// Which markers are shown: digits stay folded into their wrist or ankle
+/// until that hand or foot is selected or zoomed in far enough to separate.
+fn revealed(markers: &[BoneHandle<'_>], selected: Option<&str>) -> Vec<bool> {
+    let selected = selected.and_then(|key| markers.iter().position(|m| m.key == key));
+    let open = |owner: usize| {
+        selected.is_some_and(|s| s == owner || markers[s].owner == Some(owner))
+            || markers
+                .iter()
+                .filter(|m| m.owner == Some(owner))
+                .any(|m| m.center.distance(markers[owner].center) >= DIGIT_REVEAL)
+    };
+    markers
+        .iter()
+        .map(|m| m.center.is_finite() && m.owner.is_none_or(open))
+        .collect()
 }
 
 struct BoneView<'a> {
@@ -96,7 +149,8 @@ impl<'a> BoneView<'a> {
 
     fn markers(&self, rotations: &Rotations) -> Vec<BoneHandle<'a>> {
         let affine = self.model.compute_affine();
-        self.rig
+        let mut handles = self
+            .rig
             .joints(rotations)
             .into_iter()
             .map(|joint| {
@@ -105,26 +159,54 @@ impl<'a> BoneView<'a> {
                 BoneHandle {
                     key: joint.key,
                     name: joint.name,
+                    label: joint.label,
+                    part: joint.part,
+                    side: joint.side,
+                    parent: joint.parent,
+                    owner: None,
                     center: self.origin
                         + self.pixels_per_unit * project_to_canvas(&self.camera, displacement),
                     depth: displacement.dot(*self.camera.back()),
                     basis: self.model.rotation * joint.basis,
                     effector: joint.effector,
+                    trunk: joint.trunk,
                 }
             })
-            .filter(|joint| joint.center.is_finite())
-            .collect()
+            .collect::<Vec<_>>();
+        for index in 0..handles.len() {
+            if handles[index].part.is_digit() {
+                handles[index].owner =
+                    std::iter::successors(handles[index].parent, |p| handles[*p].parent)
+                        .find(|p| matches!(handles[*p].part, Part::Tip(_)));
+            }
+        }
+        handles
     }
 
-    fn reach(&self, key: &str, rotations: &Rotations) -> Option<BoneDrag> {
+    /// Model-space motion of one canvas pixel to the right and downwards.
+    fn pixel_axes(&self) -> Option<(Vec3, Vec3)> {
         let inverse = self.model.compute_affine().inverse();
         let right = inverse.transform_vector3(*self.camera.right()) / self.pixels_per_unit.x;
         let down = inverse.transform_vector3(-*self.camera.up()) / self.pixels_per_unit.y;
-        if !right.is_finite() || !down.is_finite() {
-            return None;
-        }
-        Some(BoneDrag::Reach {
-            limb: Box::new(self.rig.reach(key, rotations)?),
+        (right.is_finite() && down.is_finite()).then_some((right, down))
+    }
+
+    /// The drag for a handle: a two-bone reach for hands and feet, an even
+    /// bend of the spine or neck for the torso and head, and for the hips a
+    /// move of the whole model with both feet kept planted.
+    fn handle_drag(&self, marker: &BoneHandle<'_>, rotations: &Rotations) -> Option<BoneDrag> {
+        let (right, down) = self.pixel_axes()?;
+        let motion = match marker.trunk {
+            Some(Trunk::Hips) => Pull::Body {
+                feet: self.rig.planted_feet(rotations),
+                world_right: *self.camera.right() / self.pixels_per_unit.x,
+                world_down: -*self.camera.up() / self.pixels_per_unit.y,
+            },
+            Some(_) => Pull::Bend(Box::new(self.rig.bend(marker.key, rotations)?)),
+            None => Pull::Reach(Box::new(self.rig.reach(marker.key, rotations)?)),
+        };
+        Some(BoneDrag::Pull {
+            motion,
             right,
             down,
             delta: Vec2::ZERO,
@@ -132,17 +214,24 @@ impl<'a> BoneView<'a> {
     }
 }
 
-fn bone_at(markers: &[BoneHandle<'_>], pointer: Vec2, input: Rect) -> Option<usize> {
+fn bone_at(
+    markers: &[BoneHandle<'_>],
+    shown: &[bool],
+    pointer: Vec2,
+    input: Rect,
+) -> Option<usize> {
     markers
         .iter()
         .enumerate()
-        .filter(|(_, joint)| {
-            input.contains(joint.center) && pointer.distance_squared(joint.center) <= 81.0
+        .filter(|(index, joint)| {
+            shown[*index]
+                && input.contains(joint.center)
+                && pointer.distance_squared(joint.center) <= 81.0
         })
         .min_by(|(_, a), (_, b)| {
             // The larger wrist handle remains grabbable among the finger dots.
             let grip =
-                |j: &BoneHandle| j.effector.is_some() && pointer.distance_squared(j.center) <= 36.0;
+                |j: &BoneHandle| j.is_handle() && pointer.distance_squared(j.center) <= 36.0;
             grip(b)
                 .cmp(&grip(a))
                 .then_with(|| {
@@ -155,11 +244,61 @@ fn bone_at(markers: &[BoneHandle<'_>], pointer: Vec2, input: Rect) -> Option<usi
         .map(|(index, _)| index)
 }
 
-fn effector_hint(effector: Effector) -> &'static str {
-    match effector {
-        Effector::Hand => "Кисть · тяните точку",
-        Effector::Foot => "Стопа · тяните точку",
+/// Tooltip next to the cursor for a joint under it.
+fn hover_hint(joint: &BoneHandle<'_>) -> String {
+    match (joint.trunk, joint.effector) {
+        (Some(Trunk::Hips), _) => "Таз · тяните — двигать тело, стопы стоят".into(),
+        (Some(Trunk::Chest), _) => "Торс · тяните — согнуть спину".into(),
+        (Some(Trunk::Head), _) => "Голова · тяните — наклонить с шеей".into(),
+        (None, Some(Effector::Hand)) => format!("{} · тяните — двигать руку", joint.label),
+        (None, Some(Effector::Foot)) => format!("{} · тяните — двигать ногу", joint.label),
+        (None, None) => format!("{} · щелчок — выбрать", joint.label),
     }
+}
+
+/// Title and explanation in the corner of the canvas while posing.
+fn context_hint(selected: Option<&BoneHandle<'_>>) -> (String, String) {
+    let Some(joint) = selected else {
+        return (
+            "Поза".into(),
+            "Квадраты тянут цепочку целиком: синие и красные — руки и ноги, фиолетовые — таз, грудь и голова. Щёлкните точку, чтобы повернуть сустав кольцом. Синий — левая сторона, красный — правая.".into(),
+        );
+    };
+    let body = match (joint.trunk, joint.effector) {
+        (Some(Trunk::Hips), _) => "Тяните квадрат — всё тело движется, стопы остаются на месте, ноги сгибаются сами. Кольцо поворачивает таз.".into(),
+        (Some(Trunk::Chest), _) => "Тяните квадрат — спина гнётся плавной дугой, голова смотрит туда же. Кольцо поворачивает весь позвоночник.".into(),
+        (Some(Trunk::Head), _) => "Тяните квадрат — шея и голова наклоняются вместе. Кольцо поворачивает голову с шеей.".into(),
+        (None, Some(kind)) => format!(
+            "Тяните квадрат — {} сгибается сама. Кольцо поворачивает {}, {} раскрыты.",
+            if kind == Effector::Hand { "рука" } else { "нога" },
+            if kind == Effector::Hand { "кисть" } else { "стопу" },
+            if kind == Effector::Hand { "пальцы" } else { "пальцы ног" },
+        ),
+        (None, None) => {
+            let limit = joint.part.limit().to_degrees().round();
+            if limit < 180.0 {
+                format!("Предел поворота {limit}°. Потяните кольцо, чтобы повернуть.")
+            } else {
+                "Потяните кольцо, чтобы повернуть.".into()
+            }
+        }
+    };
+    (joint.label.clone(), body)
+}
+
+/// Contextual keys for the status bar while posing.
+pub(super) fn status_hint(viewer: &ImageViewer) -> Option<&'static str> {
+    if !viewer.edit.model_posing {
+        return None;
+    }
+    if viewer.model_drag.is_some() {
+        return Some("Esc — отменить жест · Shift — шаг 15°");
+    }
+    Some(match &viewer.bone_selection {
+        None => "Щелчок — выбрать сустав · Тяните квадраты — руки, ноги, таз, грудь, голова · M — отразить позу · Ctrl+Z — отменить",
+        Some(selection) if selection.paired => "Кольцо — повернуть · Shift — шаг · Del — сбросить сустав · Shift+M — на другую сторону · Esc — снять выбор",
+        Some(_) => "Кольцо — повернуть · Shift — шаг · Del — сбросить сустав · M — отразить позу · Esc — снять выбор",
+    })
 }
 
 #[cfg(test)]
@@ -191,6 +330,7 @@ pub(super) fn test_bone_center(
     .center
 }
 
+use super::edit::PoseEdit;
 use super::edit::selection::{
     frame_quad,
     live::{Live, Placement},
@@ -383,12 +523,32 @@ enum BoneDrag {
     Rotate {
         key: String,
         basis: Quat,
+        limit: f32,
     },
-    Reach {
-        limb: Box<Reach>,
+    /// Dragging a handle on the canvas.
+    Pull {
+        motion: Pull,
         right: Vec3,
         down: Vec3,
         delta: Vec2,
+    },
+    /// A ring on the torso or head turns the whole chain.
+    Turn {
+        bend: Box<Bend>,
+        /// Model rotation, to bring the ring's turn into rig space.
+        model: Quat,
+    },
+}
+
+enum Pull {
+    Reach(Box<Reach>),
+    Bend(Box<Bend>),
+    /// Rigify's torso control: the model moves, the feet stay on the floor.
+    Body {
+        feet: Vec<Reach>,
+        /// World motion of one canvas pixel.
+        world_right: Vec3,
+        world_down: Vec3,
     },
 }
 
@@ -593,16 +753,40 @@ impl Drag {
     fn reference_pose(&self, model: &ModelReference) -> ReferencePose {
         let mut pose = model.reference_pose();
         match &self.bone {
-            Some(BoneDrag::Reach {
-                limb,
+            Some(BoneDrag::Pull {
+                motion,
                 right,
                 down,
                 delta,
             }) => {
-                limb.apply(*right * delta.x + *down * delta.y, &mut pose.joints);
+                let model_delta = *right * delta.x + *down * delta.y;
+                match motion {
+                    Pull::Reach(limb) => limb.apply(model_delta, &mut pose.joints),
+                    Pull::Body {
+                        feet,
+                        world_right,
+                        world_down,
+                    } => {
+                        if *delta != Vec2::ZERO {
+                            for foot in feet {
+                                foot.apply(-model_delta, &mut pose.joints);
+                            }
+                            let shift = *world_right * delta.x + *world_down * delta.y;
+                            pose.root.position = (Vec3::from(pose.root.position) + shift).into();
+                        }
+                    }
+                    Pull::Bend(bend) => bend.apply(model_delta, &mut pose.joints),
+                }
             }
-            Some(BoneDrag::Rotate { key, basis }) if self.preview != self.initial => {
-                let rotation = (basis.inverse() * self.preview.transform().rotation).normalize();
+            Some(BoneDrag::Turn { bend, model }) if self.preview != self.initial => {
+                let turn = self.preview.transform().rotation
+                    * self.initial.transform().rotation.inverse();
+                bend.turn(model.inverse() * turn * *model, &mut pose.joints);
+            }
+            Some(BoneDrag::Turn { .. }) => {}
+            Some(BoneDrag::Rotate { key, basis, limit }) if self.preview != self.initial => {
+                let rotation = basis.inverse() * self.preview.transform().rotation;
+                let (rotation, _) = clamp_offset(rotation, *limit);
                 pose.joints.insert(key.clone(), rotation.to_array());
             }
             Some(BoneDrag::Rotate { .. }) => {}
@@ -612,7 +796,7 @@ impl Drag {
     }
 
     fn update(&mut self, pointer: Vec2, snap: bool) {
-        if let Some(BoneDrag::Reach { delta, .. }) = &mut self.bone {
+        if let Some(BoneDrag::Pull { delta, .. }) = &mut self.bone {
             let motion = pointer - self.origin;
             *delta = if motion.length_squared() >= 9.0 {
                 motion
@@ -785,7 +969,7 @@ pub(super) fn pointer(
     keys: &ButtonInput<KeyCode>,
     over_control: bool,
 ) -> bool {
-    let reset = std::mem::take(&mut viewer.edit.model_pose_reset);
+    let command = viewer.edit.model_pose_command.take();
     let context = (|| {
         let tab = editor.viewing_image?;
         let tool = viewer.edit.model_tool?;
@@ -829,16 +1013,39 @@ pub(super) fn pointer(
     {
         viewer.bone_selection = None;
     }
-    if reset && posing {
+    if let Some(command) = command.filter(|_| posing) {
         viewer.model_drag = None;
-        if let Err(error) = references.pose_selected(
-            bound.tab,
-            viewer.edit.document_mut(bound.tab).unwrap(),
-            Default::default(),
-        ) {
+        let current = &frame.model.joints;
+        let selected = viewer.bone_selection.as_ref().map(|s| s.joint.as_str());
+        let rig = references.live.rig();
+        let next = match command {
+            PoseEdit::ResetAll => Some(Rotations::new()),
+            PoseEdit::ResetJoint => selected.map(|key| {
+                let mut pose = current.clone();
+                pose.remove(key);
+                pose
+            }),
+            PoseEdit::Mirror => rig.and_then(|rig| rig.mirrored(current)),
+            PoseEdit::CopySide => {
+                rig.zip(selected)
+                    .and_then(|(rig, key)| rig.copy_side(current, key))
+            }
+            PoseEdit::Preset(preset) => rig.and_then(|rig| rig.preset(preset)),
+        };
+        // Every command is a single undo step, and a no-op adds none.
+        if let Some(next) = next.filter(|next| next != current)
+            && let Err(error) = references.pose_selected(
+                bound.tab,
+                viewer.edit.document_mut(bound.tab).unwrap(),
+                next,
+            )
+        {
             viewer.edit.error = Some(error);
         }
         return true;
+    }
+    if posing && keys.just_pressed(KeyCode::Escape) && viewer.model_drag.is_none() {
+        viewer.bone_selection = None;
     }
     {
         let photo = viewer.edit.document(Some(bound.tab)).unwrap();
@@ -934,7 +1141,10 @@ pub(super) fn pointer(
         };
         if mouse.just_released(MouseButton::Left) {
             let doc = viewer.edit.document_mut(bound.tab).unwrap();
-            let result = if posing {
+            let result = if posing && pose.root != frame.model.pose {
+                // The hips handle moves the model and bends the legs at once.
+                references.pose_and_move_selected(bound.tab, doc, pose.root, pose.joints.clone())
+            } else if posing {
                 references.pose_selected(bound.tab, doc, pose.joints.clone())
             } else {
                 references.transform_selected(bound.tab, doc, pose.root)
@@ -994,21 +1204,28 @@ pub(super) fn pointer(
             ) else {
                 return true;
             };
-            let rotations = shot.map_or(&frame.model.joints, |s| &s.view.pose.joints);
+            let rotations = &shot
+                .map_or(&frame.model.joints, |s| &s.view.pose.joints)
+                .clone();
             let markers = view.markers(rotations);
-            if let Some(index) = bone_at(&markers, cursor, input) {
+            let shown = revealed(
+                &markers,
+                viewer.bone_selection.as_ref().map(|s| s.joint.as_str()),
+            );
+            if let Some(index) = bone_at(&markers, &shown, cursor, input) {
                 let marker = &markers[index];
                 viewer.bone_selection = Some(BoneSelection {
                     bound,
                     joint: marker.key.to_owned(),
+                    paired: marker.side != Side::Center,
                 });
-                if marker.effector.is_none() {
+                if !marker.is_handle() {
                     return true;
                 }
-                let Some(reach) = view.reach(marker.key, rotations) else {
+                let Some(pull) = view.handle_drag(marker, rotations) else {
                     return true;
                 };
-                bone = Some(reach);
+                bone = Some(pull);
                 frame.center = marker.center;
                 Some((FREE, Vec2::ZERO, 1.0))
             } else {
@@ -1026,9 +1243,16 @@ pub(super) fn pointer(
                         .get(joint.key)
                         .map_or(Quat::IDENTITY, |offset| Quat::from_array(*offset));
                     initial = Transform::from_rotation((joint.basis * offset).normalize()).into();
-                    bone = Some(BoneDrag::Rotate {
-                        key: joint.key.to_owned(),
-                        basis: joint.basis,
+                    bone = Some(match view.rig.bend(joint.key, rotations) {
+                        Some(bend) if joint.trunk.is_some() => BoneDrag::Turn {
+                            bend: Box::new(bend),
+                            model: view.model.rotation,
+                        },
+                        _ => BoneDrag::Rotate {
+                            key: joint.key.to_owned(),
+                            basis: joint.basis,
+                            limit: joint.part.limit(),
+                        },
                     });
                     Some(hit)
                 } else {
@@ -1110,12 +1334,40 @@ fn handle_hint(tool: Tool, axis: usize, drag: Option<&Drag>) -> String {
         }
         _ => String::new(),
     };
+    let limited = match &drag.bone {
+        Some(BoneDrag::Rotate { basis, limit, .. }) => {
+            clamp_offset(basis.inverse() * after.rotation, *limit).1
+        }
+        _ => false,
+    };
+    let value = if limited {
+        format!("{value} · предел {}°", drag_limit_degrees(drag))
+    } else {
+        value
+    };
     format!("{label}  {value}").replace('.', ",")
+}
+
+fn drag_limit_degrees(drag: &Drag) -> f32 {
+    match &drag.bone {
+        Some(BoneDrag::Rotate { limit, .. }) => limit.to_degrees().round(),
+        _ => 180.0,
+    }
+}
+
+/// Corner panel naming the selected joint and what it does.
+struct ContextPanel {
+    root: Entity,
+    title: Entity,
+    body: Entity,
+    value: (String, String),
 }
 
 pub(super) struct Overlay {
     canvas: Entity,
     markers: Vec<Entity>,
+    bones: Vec<Entity>,
+    context: ContextPanel,
     hint: Entity,
     hint_text: Entity,
     hint_value: String,
@@ -1155,9 +1407,44 @@ impl Overlay {
         commands.entity(hint_text).insert(Pickable::IGNORE);
         let (overlay, handle_material) = viewport::spawn_overlay(commands, handles, canvas);
         commands.entity(overlay).insert((ImageOverlay, ZIndex(12)));
+        let context = surface(
+            commands,
+            canvas,
+            Node {
+                position_type: PositionType::Absolute,
+                display: Display::None,
+                left: px(12),
+                top: px(12),
+                max_width: px(330),
+                padding: UiRect::axes(px(10), px(7)),
+                border_radius: BorderRadius::all(px(6)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3),
+                ..default()
+            },
+            Color::srgba(0.06, 0.07, 0.09, 0.9),
+        );
+        commands.entity(context).insert((Pickable::IGNORE, ZIndex(14)));
+        let title = text(commands, context, font, "", 13.0, Color::WHITE);
+        let body = commands
+            .spawn((
+                Text::new(""),
+                TextFont::from_font_size(11.0).with_font(font.clone()),
+                TextColor(Color::srgb(0.72, 0.75, 0.8)),
+                Pickable::IGNORE,
+                ChildOf(context),
+            ))
+            .id();
         Self {
             canvas,
             markers: Vec::new(),
+            bones: Vec::new(),
+            context: ContextPanel {
+                root: context,
+                title,
+                body,
+                value: Default::default(),
+            },
             hint,
             hint_text,
             hint_value: String::new(),
@@ -1246,77 +1533,174 @@ impl Overlay {
                 }
                 let joint = markers.iter().find(|bone| bone.key == selection.joint)?;
                 frame.center = joint.center;
-                let label = match joint.effector {
-                    Some(kind) => effector_hint(kind),
-                    None => joint.name,
-                };
-                selected_bone = Some((joint.key, label));
+                selected_bone = Some(joint.key);
             }
             viewport.contains(frame.center).then_some((tool, frame))
         })();
-        let hovered_bone = pointer.and_then(|point| bone_at(&markers, point, viewport));
+        let shown = revealed(&markers, selected_bone);
+        let hovered_bone = pointer
+            .filter(|_| viewer.model_drag.is_none())
+            .and_then(|point| bone_at(&markers, &shown, point, viewport));
+        let selected_index = selected_bone.and_then(|key| markers.iter().position(|m| m.key == key));
+        // What the next gesture moves: a whole limb for a reach handle, or the
+        // bones hanging from a joint that turns.
+        let focus = hovered_bone.or(selected_index);
+        let reach_chain: Vec<usize> = match focus.map(|i| (i, &markers[i])) {
+            Some((_, joint)) if joint.trunk == Some(Trunk::Chest) => (0..markers.len())
+                .filter(|i| {
+                    markers[*i].part == Part::Spine
+                        || (markers[*i].part == Part::Neck
+                            && markers[*i].parent.is_some_and(|p| markers[p].trunk == Some(Trunk::Chest)))
+                })
+                .collect(),
+            Some((_, joint)) if joint.trunk == Some(Trunk::Hips) => (0..markers.len())
+                .filter(|i| {
+                    matches!(
+                        markers[*i].part,
+                        Part::Pelvis
+                            | Part::Upper(Effector::Foot)
+                            | Part::Middle(Effector::Foot)
+                            | Part::Tip(Effector::Foot)
+                    )
+                })
+                .collect(),
+            Some((_, joint)) if joint.trunk == Some(Trunk::Head) => (0..markers.len())
+                .filter(|i| matches!(markers[*i].part, Part::Neck | Part::Head))
+                .collect(),
+            Some((tip, joint)) if joint.effector.is_some() => {
+                std::iter::successors(Some(tip), |i| markers[*i].parent)
+                    .take(3)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let turning = focus.filter(|i| !markers[*i].is_handle());
+        let mut bones = 0;
+        for (child, joint) in markers.iter().enumerate() {
+            let Some(parent) = joint.parent.filter(|p| shown[*p] && shown[child]) else {
+                continue;
+            };
+            let (a, b) = (markers[parent].center, joint.center);
+            if !viewport.contains(a) && !viewport.contains(b) {
+                continue;
+            }
+            let (a, b) = (a - viewport.min, b - viewport.min);
+            let span = b - a;
+            let length = span.length();
+            if length < 3.0 {
+                continue;
+            }
+            let active = (reach_chain.contains(&parent) && reach_chain.contains(&child))
+                || turning == Some(parent);
+            let thickness = if joint.part.is_digit() { 3.0 } else { 5.0 };
+            let middle = (a + b) * 0.5;
+            let node = Node {
+                position_type: PositionType::Absolute,
+                display: Display::Flex,
+                left: px(middle.x - length * 0.5),
+                top: px(middle.y - thickness * 0.5),
+                width: px(length),
+                height: px(thickness),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::MAX,
+                ..default()
+            };
+            let look = (
+                bevy::ui::UiTransform {
+                    rotation: Rot2::radians(span.y.atan2(span.x)),
+                    ..default()
+                },
+                BackgroundColor(if active {
+                    HIGHLIGHT
+                } else {
+                    side_color(joint.side).with_alpha(0.8)
+                }),
+                BorderColor::all(OUTLINE.with_alpha(0.55)),
+            );
+            if let Some(&entity) = self.bones.get(bones) {
+                if let Ok(mut current) = nodes.get_mut(entity) {
+                    current.set_if_neq(node);
+                }
+                commands.entity(entity).insert(look);
+            } else {
+                self.bones.push(
+                    commands
+                        .spawn((node, look, Pickable::IGNORE, ZIndex(10), ChildOf(self.canvas)))
+                        .id(),
+                );
+            }
+            bones += 1;
+        }
+        for &entity in &self.bones[bones..] {
+            if let Ok(mut node) = nodes.get_mut(entity) {
+                node.display = Display::None;
+            }
+        }
         let mut visible = 0;
         for (index, joint) in markers
             .iter()
             .enumerate()
-            .filter(|(_, joint)| viewport.contains(joint.center))
+            .filter(|(index, joint)| shown[*index] && viewport.contains(joint.center))
         {
-            let selected = selected_bone.is_some_and(|(key, _)| key == joint.key);
+            let selected = selected_index == Some(index);
             let hovered = hovered_bone == Some(index);
-            let ik = joint.effector.is_some();
-            let size = if ik {
-                13.0
-            } else if selected || hovered {
-                11.0
-            } else {
-                8.0
+            let ik = joint.is_handle();
+            let base = match joint.part {
+                Part::Pelvis if ik => 22.0,
+                _ if ik => 17.0,
+                Part::Pelvis => 13.0,
+                Part::Upper(_) | Part::Middle(_) | Part::Tip(_) => 11.0,
+                Part::Spine | Part::Neck | Part::Head => 10.0,
+                Part::Finger | Part::Toe => 7.0,
+                Part::Root | Part::Clavicle | Part::Other => 8.0,
             };
+            let size = if selected || hovered { base + 4.0 } else { base };
             let order = ZIndex(if ik { 13 } else { 11 });
             let point = joint.center - viewport.min;
             let marker = Node {
                 position_type: PositionType::Absolute,
+                display: Display::Flex,
                 left: px(point.x - size / 2.0),
                 top: px(point.y - size / 2.0),
                 width: px(size),
                 height: px(size),
-                border: UiRect::all(px(1.5)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                border: UiRect::all(px(if ik { 2.0 } else { 1.5 })),
                 border_radius: if ik {
-                    BorderRadius::all(px(3))
+                    BorderRadius::all(px(4))
                 } else {
                     BorderRadius::MAX
                 },
                 ..default()
             };
-            let color = BackgroundColor(if selected || hovered {
-                HIGHLIGHT
-            } else if ik {
-                Color::srgb(0.20, 0.86, 0.79)
-            } else {
-                Color::WHITE
-            });
-            if let Some(&entity) = self.markers.get(visible) {
-                if let Ok(mut node) = nodes.get_mut(entity) {
-                    node.set_if_neq(marker);
-                }
-                commands.entity(entity).insert((color, order));
-            } else {
+            let look = (
+                BackgroundColor(if selected || hovered {
+                    HIGHLIGHT
+                } else if joint.trunk.is_some() {
+                    TRUNK
+                } else {
+                    side_color(joint.side)
+                }),
+                BorderColor::all(if ik { Color::WHITE } else { OUTLINE }),
+                order,
+            );
+            if visible == self.markers.len() {
                 self.markers.push(
                     commands
-                        .spawn((
-                            marker,
-                            color,
-                            BorderColor::all(Color::srgb(0.12, 0.14, 0.17)),
-                            Pickable::IGNORE,
-                            order,
-                            ChildOf(self.canvas),
-                        ))
+                        .spawn((marker.clone(), Pickable::IGNORE, ChildOf(self.canvas)))
                         .id(),
                 );
             }
+            let entry = self.markers[visible];
+            if let Ok(mut node) = nodes.get_mut(entry) {
+                node.set_if_neq(marker);
+            }
+            commands.entity(entry).insert(look);
             visible += 1;
         }
-        for &entity in &self.markers[visible..] {
-            if let Ok(mut node) = nodes.get_mut(entity) {
+        for &entry in &self.markers[visible..] {
+            if let Ok(mut node) = nodes.get_mut(entry) {
                 node.display = Display::None;
             }
         }
@@ -1324,7 +1708,7 @@ impl Overlay {
         let reaching = viewer
             .model_drag
             .as_ref()
-            .is_some_and(|drag| matches!(drag.bone, Some(BoneDrag::Reach { .. })));
+            .is_some_and(|drag| matches!(drag.bone, Some(BoneDrag::Pull { .. })));
         let highlight = viewer
             .model_drag
             .as_ref()
@@ -1375,22 +1759,42 @@ impl Overlay {
                     commands.entity(self.hint_text).insert(Text::new(&value));
                     self.hint_value = value;
                 }
-            } else if let Some(name) = hovered_bone
-                .filter(|_| !dragging)
-                .and_then(|i| markers[i].effector.map(effector_hint))
-                .or_else(|| selected_bone.map(|(_, name)| name))
-            {
+            } else if let (Some(index), Some(cursor)) = (hovered_bone, pointer) {
+                let value = hover_hint(&markers[index]);
+                let width = (value.chars().count() as f32 * 7.0 + 16.0).min(viewport.width());
+                let pos = (cursor - viewport.min + Vec2::new(16.0, 12.0)).clamp(
+                    Vec2::ZERO,
+                    (viewport.size() - Vec2::new(width, 25.0)).max(Vec2::ZERO),
+                );
                 node.display = Display::Flex;
-                node.max_width = px(viewport.width());
-                node.left = px(12.0);
-                node.top = px(12.0);
-                if name != self.hint_value {
-                    commands.entity(self.hint_text).insert(Text::new(name));
-                    self.hint_value = name.to_owned();
+                node.max_width = px(width);
+                node.left = px(pos.x);
+                node.top = px(pos.y);
+                if value != self.hint_value {
+                    commands.entity(self.hint_text).insert(Text::new(&value));
+                    self.hint_value = value;
                 }
             } else {
                 node.display = Display::None;
             }
+        }
+        let context = (viewer.edit.model_posing && !markers.is_empty())
+            .then(|| context_hint(selected_index.map(|i| &markers[i])));
+        if let Ok(mut node) = nodes.get_mut(self.context.root) {
+            node.display = if context.is_some() {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        }
+        if let Some(value) = context
+            && value != self.context.value
+        {
+            commands
+                .entity(self.context.title)
+                .insert(Text::new(&value.0));
+            commands.entity(self.context.body).insert(Text::new(&value.1));
+            self.context.value = value;
         }
         let key = geometry.as_ref().map(|(tool, frame)| {
             (
@@ -1439,6 +1843,104 @@ mod tests {
             preview: pose,
             bone: None,
         }
+    }
+
+    fn handle(key: &'static str, part: Part, side: Side, parent: Option<usize>, at: Vec2) -> BoneHandle<'static> {
+        BoneHandle {
+            key,
+            name: key,
+            label: key.into(),
+            part,
+            side,
+            parent,
+            owner: None,
+            center: at,
+            depth: 0.0,
+            basis: Quat::IDENTITY,
+            effector: matches!(part, Part::Tip(_)).then_some(Effector::Hand),
+            trunk: None,
+        }
+    }
+
+    fn arm(finger: Vec2) -> Vec<BoneHandle<'static>> {
+        let hand = Part::Tip(Effector::Hand);
+        let mut markers = vec![
+            handle("elbow", Part::Middle(Effector::Hand), Side::Left, None, Vec2::new(60., 100.)),
+            handle("hand", hand, Side::Left, Some(0), Vec2::new(100., 100.)),
+            handle("index_01", Part::Finger, Side::Left, Some(1), finger),
+            handle("index_02", Part::Finger, Side::Left, Some(2), finger + Vec2::X * 4.),
+        ];
+        markers[2].owner = Some(1);
+        markers[3].owner = Some(1);
+        markers
+    }
+
+    #[test]
+    fn fingers_fold_into_the_wrist_until_selected_or_zoomed() {
+        let input = Rect::new(0., 0., 400., 300.);
+        let markers = arm(Vec2::new(112., 100.));
+        let folded = revealed(&markers, None);
+        assert_eq!(folded, [true, true, false, false]);
+        // A hidden finger cannot be picked; the wrist stays the target.
+        assert_eq!(bone_at(&markers, &folded, Vec2::new(112., 100.), input), None);
+        assert_eq!(bone_at(&markers, &folded, Vec2::new(104., 101.), input), Some(1));
+        for selected in ["hand", "index_01", "index_02"] {
+            let open = revealed(&markers, Some(selected));
+            assert_eq!(open, [true; 4], "{selected}");
+            assert_eq!(bone_at(&markers, &open, Vec2::new(112., 100.), input), Some(2));
+        }
+        // Selecting another joint folds them again.
+        assert_eq!(revealed(&markers, Some("elbow")), folded);
+        // Zoomed in, the digits spread apart and open by themselves.
+        let zoomed = arm(Vec2::new(165., 100.));
+        assert_eq!(revealed(&zoomed, None), [true; 4]);
+        // The wrist handle wins over a nearby finger dot.
+        let open = revealed(&markers, Some("hand"));
+        let mut crowded = arm(Vec2::new(107., 100.));
+        crowded[3].center = Vec2::new(140., 100.);
+        assert_eq!(bone_at(&crowded, &open, Vec2::new(105., 100.), input), Some(1));
+        // Off-canvas joints are never picked.
+        assert_eq!(bone_at(&markers, &folded, Vec2::new(100., 100.), Rect::new(0., 0., 50., 50.)), None);
+    }
+
+    #[test]
+    fn joint_hints_name_the_joint_and_its_gesture() {
+        let markers = arm(Vec2::new(112., 100.));
+        assert!(hover_hint(&markers[1]).contains("двигать руку"));
+        assert!(hover_hint(&markers[0]).contains("щелчок — выбрать"));
+        assert_eq!(context_hint(None).0, "Поза");
+        assert!(context_hint(Some(&markers[0])).1.contains("Предел поворота 160°"));
+        assert!(context_hint(Some(&markers[1])).1.contains("пальцы раскрыты"));
+    }
+
+    #[test]
+    fn joint_rotation_stops_at_the_part_limit() {
+        let model = ModelReference {
+            asset: String::new(),
+            uid: None,
+            direction: [0., 0., 1.],
+            center: [200., 150.],
+            pending_frame: None,
+            pixels_per_unit: 1.,
+            pose: Transform::IDENTITY.into(),
+            joints: Default::default(),
+        };
+        let mut neck = drag(Tool::Rotate, 0, Vec2::ZERO);
+        let basis = Quat::from_rotation_y(0.4);
+        neck.initial = Transform::from_rotation(basis).into();
+        neck.preview = Transform::from_rotation(basis * Quat::from_rotation_x(1.5)).into();
+        neck.bone = Some(BoneDrag::Rotate {
+            key: "neck".into(),
+            basis,
+            limit: Part::Neck.limit(),
+        });
+        let offset = Quat::from_array(neck.reference_pose(&model).joints["neck"]);
+        assert!((offset.angle_between(Quat::IDENTITY) - 60f32.to_radians()).abs() < 1e-4);
+        assert!(handle_hint(Tool::Rotate, 0, Some(&neck)).contains("предел 60°"));
+        neck.preview = Transform::from_rotation(basis * Quat::from_rotation_x(0.5)).into();
+        let offset = Quat::from_array(neck.reference_pose(&model).joints["neck"]);
+        assert!(offset.abs_diff_eq(Quat::from_rotation_x(0.5), 1e-5));
+        assert!(!handle_hint(Tool::Rotate, 0, Some(&neck)).contains("предел"));
     }
 
     #[test]

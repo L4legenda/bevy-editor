@@ -842,34 +842,6 @@ fn gpu_browser_context_menu_selects_files_and_separates_creation_actions() {
     click(&mut app, window, empty, MouseButton::Right);
     assert_menu(&app, None);
     assert!(app.world().resource::<Editor>().viewing_model.is_none());
-    let [(unwrap, _), (udim, _), (size, _), (bake, _), (quality, _), (names, _)] =
-        app.world().resource::<ContextUi>().import_labels;
-    for expected in [AutoUnwrap::All, AutoUnwrap::Off, AutoUnwrap::Missing] {
-        let point = rect(&mut app, unwrap).center();
-        click(&mut app, window, point, MouseButton::Left);
-        assert_eq!(app.world().resource::<UvState>().auto_unwrap(), expected);
-        assert!(app.world().get::<AccessibleLabel>(unwrap).unwrap().0.ends_with(expected.label()));
-    }
-    let point = rect(&mut app, udim).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert!(!app.world().resource::<UvState>().detect_udim_on_import());
-    click(&mut app, window, point, MouseButton::Left);
-    assert!(app.world().resource::<UvState>().detect_udim_on_import());
-    let point = rect(&mut app, size).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert_eq!(app.world().resource::<UvState>().texture_size_on_import(), 2048);
-    let point = rect(&mut app, bake).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert!(app.world().resource::<UvState>().bake_on_load());
-    let point = rect(&mut app, quality).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert_eq!(
-        app.world().resource::<UvState>().bake_defaults().quality,
-        crate::editor::model_bake_settings::Quality::Standard,
-    );
-    let point = rect(&mut app, names).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert!(!app.world().resource::<UvState>().bake_defaults().match_names);
     capture_when(&mut app, &target, &output.join("02-empty-menu.png"), |_| {
         true
     });
@@ -1206,10 +1178,6 @@ fn gpu_browser_import_and_context_folders() {
     click(&mut app, window, empty, MouseButton::Right);
     assert!(app.world().resource::<Editor>().browser_popup);
     assert!(app.world().resource::<BrowserContext>().phase == Phase::Menu);
-    let [(unwrap, _), ..] = app.world().resource::<ContextUi>().import_labels;
-    let point = rect(&mut app, unwrap).center();
-    click(&mut app, window, point, MouseButton::Left);
-    assert_eq!(app.world().resource::<UvState>().auto_unwrap(), AutoUnwrap::All);
     capture_when(
         &mut app,
         &target,

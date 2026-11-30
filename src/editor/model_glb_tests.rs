@@ -1014,6 +1014,15 @@ pub(in crate::editor) fn import_geometry(source: &Glb) -> Result<Geometry, Strin
         if let Some(indices) = reader.read_indices() {
             mesh.insert_indices(bevy::mesh::Indices::U32(indices.into_u32().collect()));
         }
+        if let Some(joints) = reader.read_joints(0)
+            && let Some(weights) = reader.read_weights(0)
+        {
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_JOINT_INDEX,
+                bevy::mesh::VertexAttributeValues::Uint16x4(joints.into_u16().collect()),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights.into_f32().collect::<Vec<_>>());
+        }
         let id_colors = read_id_colors(&parsed.document, &primitive, blob, mesh.count_vertices())?;
         let source_parts = read_source_parts(&parsed.document, &primitive, blob, mesh.count_vertices())?;
         from_mesh_with_topology(
@@ -1508,4 +1517,62 @@ fn game_export_audit_asset() {
         100. * (1. - bytes.len() as f64 / original.data().len() as f64),
         images.len(), before.animations().count(), destination.display(),
     );
+}
+
+#[test]
+fn skinned_mesh_keeps_joint_weights_through_extrude_save_reopen_and_game_export() {
+    use crate::editor::model_mesh::{Element, Selection, SkinWeights};
+
+    let (mut source, mut object) = fixture();
+    // A two-joint skin on the mesh node, like a character exported from Blender.
+    let root = &mut source.json;
+    root["nodes"].as_array_mut().unwrap().extend([json!({"name":"hips"}), json!({"name":"spine"})]);
+    root["nodes"][0]["skin"] = json!(0);
+    root["scenes"][0]["nodes"] = json!([0, 1]);
+    root["nodes"][1]["children"] = json!([2]);
+    root["skins"] = json!([{"joints":[1, 2]}]);
+    let skins = [
+        SkinWeights { joints: [0, 0, 0, 0], weights: [1., 0., 0., 0.] },
+        SkinWeights { joints: [1, 0, 0, 0], weights: [1., 0., 0., 0.] },
+        SkinWeights { joints: [0, 1, 0, 0], weights: [0.5, 0.5, 0., 0.] },
+    ];
+    for (corner, skin) in object.geometry.faces[0].corners.iter_mut().zip(skins) {
+        corner.skin = Some(skin);
+    }
+    let mut selection = Selection { kind: Element::Face, faces: [0].into(), ..default() };
+    object.geometry.extrude(&mut selection, 0.5).unwrap();
+    let mut selection = Selection { kind: Element::Face, ..default() };
+    selection.all(&object.geometry);
+    object.geometry.subdivide(&mut selection).unwrap();
+    assert!(object.geometry.faces.iter().flat_map(|f| &f.corners).all(|c| c.skin.is_some()));
+    source.save(&[object.clone()], &[]).unwrap();
+
+    let reopened = Glb::load(&source.path).unwrap();
+    assert_eq!(reopened.json["nodes"][0]["skin"], 0);
+    let mesh = reopened.json["nodes"][0]["mesh"].as_u64().unwrap() as usize;
+    assert!(!reopened.json["meshes"][mesh]["primitives"][0]["attributes"]["JOINTS_0"].is_null());
+    let geometry = import_geometry(&reopened).unwrap();
+    assert_eq!(geometry.positions.len(), object.geometry.positions.len());
+    let vertex_skins = geometry.vertex_skins().unwrap();
+    for skin in &vertex_skins {
+        assert!((skin.weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+    // Original pure-hips and pure-spine vertices keep their single influence.
+    assert!(vertex_skins.contains(&skins[0]) && vertex_skins.contains(&skins[1]));
+    // The edited character still exports for the game with its skin intact.
+    let game = Glb::parse(source.path.clone(), reopened.game_export_bytes().unwrap()).unwrap();
+    assert_eq!(game.json["nodes"][0]["skin"], 0);
+    fs::remove_dir_all(source.path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn skin_weights_blend_keeps_four_strongest_and_normalizes() {
+    use crate::editor::model_mesh::SkinWeights;
+    let a = SkinWeights { joints: [0, 1, 2, 3], weights: [0.4, 0.3, 0.2, 0.1] };
+    let b = SkinWeights { joints: [4, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] };
+    let mixed = SkinWeights::blend([(Some(&a), 0.5), (Some(&b), 0.5)]).unwrap();
+    assert_eq!(mixed.joints, [4, 0, 1, 2]);
+    assert!((mixed.weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    assert_eq!(SkinWeights::blend([(None, 1.0)]), None);
+    assert_eq!(SkinWeights::blend([(Some(&a), 0.0), (None, 1.0)]), None);
 }

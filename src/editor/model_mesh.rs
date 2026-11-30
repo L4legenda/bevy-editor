@@ -83,6 +83,46 @@ pub(super) struct Corner {
     pub id_color: Option<Vec3>,
     pub source_part: Option<Arc<SourcePart>>,
     pub source_normal: Option<Vec3>,
+    /// Skin influences from the source mesh, kept so skinned characters survive edits.
+    pub skin: Option<SkinWeights>,
+}
+
+/// Four joint influences of a skinned vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SkinWeights {
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+impl SkinWeights {
+    /// Weighted mix of several influences: keeps the four strongest joints, normalized.
+    pub fn blend<'a>(items: impl IntoIterator<Item = (Option<&'a SkinWeights>, f32)>) -> Option<Self> {
+        let mut total: Vec<(u16, f32)> = Vec::new();
+        for (skin, factor) in items {
+            let Some(skin) = skin else { continue };
+            for (&joint, &weight) in skin.joints.iter().zip(&skin.weights) {
+                let weight = weight * factor.max(0.0);
+                if weight <= 0.0 {
+                    continue;
+                }
+                match total.iter_mut().find(|(j, _)| *j == joint) {
+                    Some(entry) => entry.1 += weight,
+                    None => total.push((joint, weight)),
+                }
+            }
+        }
+        total.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        total.truncate(4);
+        let sum: f32 = total.iter().map(|(_, w)| w).sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            return None;
+        }
+        let mut result = Self { joints: [0; 4], weights: [0.0; 4] };
+        for (i, (joint, weight)) in total.into_iter().enumerate() {
+            result.joints[i] = joint;
+            result.weights[i] = weight / sum;
+        }
+        Some(result)
+    }
 }
 impl Corner {
     pub fn new(vertex: usize) -> Self {
@@ -94,6 +134,7 @@ impl Corner {
             id_color: None,
             source_part: None,
             source_normal: None,
+            skin: None,
         }
     }
     fn between(&self, other: &Self, vertex: usize, t: f32) -> Self {
@@ -105,6 +146,7 @@ impl Corner {
             id_color: self.id_color.zip(other.id_color).map(|(a, b)| a.lerp(b, t)),
             source_part: common_source_part([self, other].into_iter()).cloned(),
             source_normal: None,
+            skin: SkinWeights::blend([(self.skin.as_ref(), 1.0 - t), (other.skin.as_ref(), t)]),
         }
     }
 }
@@ -150,6 +192,8 @@ pub(super) struct Buffers {
     pub id_colors: Vec<Option<Vec3>>,
     pub source_parts: Vec<Arc<SourcePart>>,
     pub source_part_ids: Vec<u32>,
+    /// Per output vertex; empty when the geometry carries no skin.
+    pub skins: Vec<SkinWeights>,
     pub indices: Vec<u32>,
     pub polygons: Vec<Vec<u32>>,
 }
@@ -1111,6 +1155,7 @@ impl Geometry {
                     id_color: corners.iter().map(|c| c.id_color).sum::<Option<Vec3>>()
                         .map(|color| color / count),
                     source_part: common_source_part(corners.iter()).cloned(),
+                    skin: SkinWeights::blend(corners.iter().map(|c| (c.skin.as_ref(), 1.0))),
                 };
                 for j in 0..corners.len() {
                     polygons.push(vec![
@@ -1803,8 +1848,33 @@ impl Geometry {
             }
         })
     }
+    /// One skin per vertex, or `None` when nothing in the mesh is skinned.
+    /// Vertices created without influences borrow those of the nearest skinned vertex.
+    pub fn vertex_skins(&self) -> Option<Vec<SkinWeights>> {
+        let mut skins: Vec<Option<SkinWeights>> = vec![None; self.positions.len()];
+        for corner in self.faces.iter().flat_map(|f| &f.corners) {
+            if let Some(skin) = corner.skin
+                && let Some(slot) = skins.get_mut(corner.vertex)
+                && slot.is_none()
+            {
+                *slot = Some(skin);
+            }
+        }
+        let skinned: Vec<usize> = (0..skins.len()).filter(|&i| skins[i].is_some()).collect();
+        if skinned.is_empty() {
+            return None;
+        }
+        Some((0..skins.len()).map(|i| skins[i].unwrap_or_else(|| {
+            let p = self.positions[i];
+            let nearest = skinned.iter().copied()
+                .min_by(|&a, &b| p.distance_squared(self.positions[a]).total_cmp(&p.distance_squared(self.positions[b])))
+                .unwrap();
+            skins[nearest].unwrap()
+        })).collect())
+    }
     pub fn buffers(&self) -> BTreeMap<usize, Buffers> {
         let normals = self.smooth_normals();
+        let skins = self.vertex_skins();
         let mut output: BTreeMap<usize, Buffers> = BTreeMap::new();
         let mut maps: BTreeMap<usize, HashMap<[u32; 17], u32>> = BTreeMap::new();
         let mut source_parts = BTreeMap::<usize, HashMap<&SourcePart, u32>>::new();
@@ -1851,6 +1921,9 @@ impl Geometry {
                             buffers.uv.push(c.uv.to_array());
                             buffers.uv1.push(c.uv1.to_array());
                             buffers.colors.push(c.color.to_array());
+                            if let Some(skins) = &skins {
+                                buffers.skins.push(skins[c.vertex]);
+                            }
                             if buffers.id_colors.is_empty() && c.id_color.is_some() {
                                 buffers.id_colors.resize(index as usize, None);
                             }
@@ -1882,4 +1955,4 @@ fn common_source_part<'a>(mut corners: impl Iterator<Item = &'a Corner>) -> Opti
 
 #[cfg(test)]
 #[path = "model_mesh_tests.rs"]
-mod tests;
+pub(in crate::editor) mod tests;

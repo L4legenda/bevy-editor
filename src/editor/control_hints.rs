@@ -127,17 +127,6 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
         }
     }
     Some(match action {
-        Action::BrowserAutoUnwrap =>
-            "Авторазвёртка для редактируемого импорта OBJ и FBX: строить только недостающие UV, строить для всех наборов или требовать готовые UV.".into(),
-        Action::BrowserDetectUdim => super::model_viewer::editing::uv::UDIM_IMPORT_HINT.into(),
-        Action::BrowserTextureSize =>
-            "Разрешение новых наборов текстур при открытии модели. Сохранённые наборы используют своё разрешение.".into(),
-        Action::BrowserBakeOnLoad =>
-            "Подготовить карты видимых наборов при первом входе в режим рисования. Сохранённые карты используются повторно.".into(),
-        Action::BrowserBakeQuality =>
-            "Качество ручного и автоматического запекания для моделей без записанных настроек. Нажмите, чтобы выбрать следующий вариант.".into(),
-        Action::BrowserBakeMatchNames =>
-            "Для новых моделей сопоставлять детали high-poly и low-poly по именам с учётом окончаний _high и _low.".into(),
         Action::Generation(super::GenerationAction::Open) => "Открыть генерацию 3D модели по изображению. Настройки сохраняются при переключении вкладок.".into(),
         Action::Generation(super::GenerationAction::Toggle) if editor.generation.active => "Закрыть вкладку генерации и вернуться к предыдущему документу.".into(),
         Action::Generation(super::GenerationAction::Toggle) => "Открыть генерацию 3D модели по изображению.".into(),
@@ -236,8 +225,15 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
             super::ImageEditAction::Undo => "Ctrl+Z · Отменить последнее изменение изображения.".into(),
             super::ImageEditAction::SizeMenu => "Библиотека кистей или параметры карандаша и ластика. Колесо или Shift + движение мыши меняют размер.".into(),
             super::ImageEditAction::Redo => "Ctrl+Shift+Z / Ctrl+Y · Повторить изменение изображения.".into(),
-            super::ImageEditAction::ModelPose => "Тяните за квадрат на запястье или щиколотке, чтобы согнуть конечность. Для вращения выберите сустав и потяните кольцо. Esc отменяет жест.".into(),
+            super::ImageEditAction::ModelPose => "Тяните квадраты: кисти и стопы сгибают конечности, таз двигает тело, грудь и голова гнут спину и шею. Для вращения выберите сустав и потяните кольцо. Esc отменяет жест.".into(),
             super::ImageEditAction::ModelPoseReset => "Вернуть все суставы к исходной позе.".into(),
+            super::ImageEditAction::ModelPoseEdit(edit) => match edit {
+                super::image_viewer::edit::PoseEdit::ResetAll => "Вернуть все суставы к исходной позе.".into(),
+                super::image_viewer::edit::PoseEdit::ResetJoint => "Del · Вернуть выбранный сустав к исходному повороту.".into(),
+                super::image_viewer::edit::PoseEdit::Mirror => "M · Отразить позу: левая и правая стороны меняются местами.".into(),
+                super::image_viewer::edit::PoseEdit::CopySide => "Shift+M · Скопировать позу выбранной руки или ноги на другую сторону.".into(),
+                super::image_viewer::edit::PoseEdit::Preset(preset) => format!("Поставить «{}». Отменяется одним Ctrl+Z.", preset.label()),
+            },
             super::ImageEditAction::ColorPicker(_) => "Выбрать цвет. Изменения применяются по ОК; Esc — отмена.".into(),
             super::ImageEditAction::SwapColors => "X · Поменять основной и фоновый цвета местами.".into(),
             super::ImageEditAction::ResetColors => "D · Вернуть чёрный основной и белый фоновый цвет.".into(),
@@ -327,6 +323,7 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
                 UvAction::Padding => "Расстояние между островами для следующей авторазвёртки: 4, 8 или 16 пикселей.",
                 UvAction::Quality(_) => "Выберите баланс между растяжением поверхности и количеством швов для следующей развёртки.",
                 UvAction::DetectUdim => super::model_viewer::editing::uv::UDIM_IMPORT_HINT,
+                UvAction::Import(setting) => setting.hint(),
                 UvAction::RotateBack => "Повернуть выбранные UV-острова на 90° по часовой стрелке. R — свободный поворот.",
                 UvAction::FlipU => "Отразить выбранные UV-острова по горизонтали вокруг центра выделения.",
                 UvAction::FlipV => "Отразить выбранные UV-острова по вертикали вокруг центра выделения.",
@@ -350,8 +347,8 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
             "Alt+Z · X-Ray: полупрозрачная модель, скрытые вершины и рёбра, выделение сквозь геометрию.".into(),
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::ExtrudeTool)) =>
             "Потяните ручку «+» над выделением или нажмите E. Во время экструзии X, Y и Z ограничивают движение по мировой оси.".into(),
-        Action::ModelView(ModelViewAction::Edit(ModelEditAction::BeginBevel { vertices: false })) =>
-            "Фаска (Bevel) · Ctrl+B".into(),
+        Action::ModelView(ModelViewAction::Edit(ModelEditAction::BevelTool)) =>
+            "Потяните круглую ручку над выделением, чтобы сделать фаску. Ctrl+B — фаска с клавиатуры.".into(),
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::BeginLoopCut)) =>
             "Разрез петлёй (Loop Cut) · Ctrl+R".into(),
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::BeginKnife { only_selected: false })) =>

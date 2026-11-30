@@ -379,12 +379,12 @@ fn setup(
     let status = text(&mut commands, panel, &interface.font, "", 14.0, TEXT);
     commands
         .entity(status)
-        .insert(AccessibleLabel("Выделение модели".into()));
+        .insert(AccessibleLabel("Состояние модели".into()));
     let hint = text(
         &mut commands,
         panel,
         &interface.font,
-        "ЛКМ — выбор · ПКМ + WASD / Q E — полёт · Alt+ЛКМ — орбита · СКМ — панорама · G/R/S — трансформации",
+        "",
         12.0,
         MUTED,
     );
@@ -392,6 +392,7 @@ fn setup(
         commands.entity(entity).insert((
             ChildOf(canvas),
             Node {
+                display: Display::None,
                 position_type: PositionType::Absolute,
                 left: px(10),
                 bottom: px(bottom),
@@ -1060,34 +1061,25 @@ fn refresh(
                 .map(|error| format!("Не удалось показать модель: {error}"))
                 .unwrap_or_else(|| {
                     if !editing.status.is_empty() {
-                        return editing.selection_label(editor.viewing_model).map_or_else(
-                            || editing.status.clone(),
-                            |selected| format!("{selected} · {}", editing.status),
-                        );
-                    }
-                    if viewer.fitted {
-                        editing
-                            .selection_label(editor.viewing_model)
-                            .unwrap_or_else(|| "Модель загружена".into())
+                        editing.status.clone()
+                    } else if viewer.fitted {
+                        String::new()
                     } else {
                         "Загрузка модели…".into()
                     }
                 });
+            if let Ok(mut node) = nodes.get_mut(ui.status) {
+                let display = if text.is_empty() { Display::None } else { Display::Flex };
+                if node.display != display {
+                    node.display = display;
+                }
+            }
             if status.0 != text {
                 status.0 = text;
             }
         }
         if let Ok(mut hint) = labels.get_mut(ui.hint) {
-            let text: String = if matches!(viewer.source, Some(ModelSource::Fbx(_))) {
-                "ПКМ + WASD — полёт · Alt+ЛКМ — орбита · СКМ — панорама".into()
-            } else if editing.mode(editor.viewing_model)
-                == crate::editor::model_document::Mode::Paint
-            {
-                "ПКМ + WASD — полёт · Alt+ЛКМ — орбита · Alt+двойной ЛКМ — центр орбиты · Alt+ПКМ — зум · [ / ] — размер кисти · Ctrl+ПКМ — размер и жёсткость".into()
-            } else if editing.mode(editor.viewing_model) == crate::editor::model_document::Mode::Uv
-            {
-                "Alt+ЛКМ — орбита · Ctrl+S — сохранить".into()
-            } else if let Some(gesture) = &editing.gesture {
+            let text: String = if let Some(gesture) = &editing.gesture {
                 if gesture.is_extruding() {
                     "Двигайте курсор, чтобы задать расстояние · Ctrl — привязка к шагу".into()
                 } else if gesture.is_beveling() {
@@ -1112,8 +1104,14 @@ fn refresh(
                 "ЛКМ — выделить вершины, рёбра или грани · Потяните «+» или нажмите E · Esc — выйти"
                     .into()
             } else {
-                "ЛКМ — выбор / рамка · Shift — добавить · Ctrl — исключить · ПКМ + WASD / Q E — полёт · Alt+ЛКМ — орбита · G/R/S — трансформации".into()
+                String::new()
             };
+            if let Ok(mut node) = nodes.get_mut(ui.hint) {
+                let display = if text.is_empty() { Display::None } else { Display::Flex };
+                if node.display != display {
+                    node.display = display;
+                }
+            }
             if hint.0 != text {
                 hint.0 = text;
             }

@@ -3,6 +3,10 @@ import bevy_pbr::render::mesh_view_bindings::view;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> params: vec4<f32>;
 
+fn edge_extent(primitive: f32) -> f32 {
+    return select(2.0, 4.0, primitive > 1.5);
+}
+
 fn overlay_depth(clip: vec4<f32>) -> f32 {
     // Treat the line as a thin layer on the surface. A fixed percentage of
     // depth can lift several screen pixels of an occluded edge above a face.
@@ -32,7 +36,7 @@ fn vertex(input: Vertex) -> VertexOutput {
             let tangent = view.clip_from_world * vec4<f32>(v.normal, 0.0);
             let direction = (tangent.xy * clip.w - clip.xy * tangent.w) * viewport;
             let unit = direction / max(length(direction), 0.000001);
-            offset = vec2<f32>(-unit.y, unit.x) * v.uv.x * 2.0;
+            offset = vec2<f32>(-unit.y, unit.x) * v.uv.x * edge_extent(v.color.w);
         }
         clip = vec4<f32>(clip.xy + offset * params.x * 2.0 / viewport * clip.w,
             overlay_depth(clip), clip.w);
@@ -47,7 +51,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let opacity = params.y * select(1.0, 1.8, in.color.w < -0.5);
         return vec4<f32>(in.color.rgb, opacity);
     }
-    let distance = select(length(in.uv) * 4.0, abs(in.uv.x) * 2.0, in.color.w > 0.75);
+    let distance = select(
+        length(in.uv) * 4.0, abs(in.uv.x) * edge_extent(in.color.w), in.color.w > 0.75,
+    );
+    if in.color.w > 1.5 {
+        let aa = max(fwidth(distance) * 0.5, 0.3);
+        let coverage = 1.0 - smoothstep(1.65 - aa, 1.65 + aa, distance);
+        return vec4<f32>(in.color.rgb * 1.4, coverage);
+    }
     let radius = select(2.55, 0.88, in.color.w > 0.75);
     let aa = max(fwidth(distance) * 0.5, 0.3);
     let coverage = 1.0 - smoothstep(radius - aa, radius + aa, distance);

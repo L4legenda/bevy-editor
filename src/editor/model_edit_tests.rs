@@ -1,6 +1,8 @@
 //! Complete model-document workflow through the real editor and renderer.
 #[path = "model_wireframe_tests.rs"]
 mod wireframe_tests;
+#[path = "model_bones_tests.rs"]
+mod bones_tests;
 use super::*;
 use crate::EditorProject;
 use crate::editor::{
@@ -27,7 +29,7 @@ fn warm(app: &mut App, count: usize) {
 #[test]
 #[ignore = "requires GPU; clicks the mesh-editing toolbar buttons"]
 fn gpu_mesh_toolbar_starts_bevel_loop_cut_and_knife() {
-    let (mut app, window, _) = crate::editor::tests::lighting_ui_render::fixture();
+    let (mut app, window, target) = crate::editor::tests::lighting_ui_render::fixture();
     app.world_mut().write_message(Action::ViewModel(0));
     model_ready(&mut app, 0);
     send(&mut app, EditAction::Mode(Mode::Edit));
@@ -57,6 +59,31 @@ fn gpu_mesh_toolbar_starts_bevel_loop_cut_and_knife() {
         mouse(&mut app, window, ButtonState::Pressed);
         mouse(&mut app, window, ButtonState::Released);
         warm(&mut app, 3);
+        if label.starts_with("Фаска") {
+            let rect = canvas_rect(&mut app);
+            let (center, handle, undo) = {
+                let world = app.world();
+                let state = world.resource::<State>();
+                assert!(state.bevel_tool && state.gesture.is_none());
+                let doc = &state.documents[&0];
+                let (center, handle) = input::bevel_handle(doc, world.resource::<Viewer>(), rect).unwrap();
+                (center, handle, doc.undo.len())
+            };
+            // The handle points outward along the edge normal, away from the body.
+            let image = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/model-edit-qa/bevel-handle.png");
+            std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+            capture_when(&mut app, &target, &image, |_| true);
+            move_pointer(&mut app, window, handle);
+            mouse(&mut app, window, ButtonState::Pressed);
+            assert!(app.world().resource::<State>().gesture.as_ref().is_some_and(started));
+            move_pointer(&mut app, window, handle + (handle - center).normalize() * 16.0);
+            mouse(&mut app, window, ButtonState::Released);
+            let state = app.world().resource::<State>();
+            assert!(state.gesture.is_none());
+            assert_eq!(state.documents[&0].undo.len(), undo + 1);
+            continue;
+        }
         assert!(app.world().resource::<State>().gesture.as_ref().is_some_and(started), "{label}");
         key(&mut app, window, KeyCode::Escape, Key::Escape);
         assert!(app.world().resource::<State>().gesture.is_none());
@@ -1857,8 +1884,8 @@ fn gpu_model_selection_feedback_identifies_faces_edges_and_vertices() {
 
     for (kind, hits, tag, one, two) in [
         (Element::Vertex, vertices, 0.5, "02-vertex.png", "03-two-vertices.png"),
-        (Element::Edge, edges, 1.0, "04-edge.png", "05-two-edges.png"),
-        (Element::Face, faces, 1.0, "06-face.png", "07-two-faces.png"),
+        (Element::Edge, edges, 2.0, "04-edge.png", "05-two-edges.png"),
+        (Element::Face, faces, 2.0, "06-face.png", "07-two-faces.png"),
     ] {
         assert_eq!(hits.len(), 2);
         send(&mut app, EditAction::Element(kind));

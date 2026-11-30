@@ -24,6 +24,7 @@ pub(super) struct UvUi {
     resolution: Entity,
     padding: Entity,
     detect_udim: Entity,
+    import_settings: [Entity; 5],
     auto: Entity,
     cancel: Entity,
     selection: Entity,
@@ -827,6 +828,13 @@ pub(super) fn setup(
         .entity(detect_udim)
         .insert(AccessibleLabel("Распознавать UDIM при импорте".into()));
     control_hints::attach(&mut commands, detect_udim, UDIM_IMPORT_HINT);
+    let import_settings = super::ImportSetting::ALL.map(|setting| {
+        let row = property_row(&mut commands, import, &interface.font, setting.title(), setting.hint());
+        let button = control(&mut commands, row, &interface.font, "", UvAction::Import(setting), false);
+        commands.entity(button).insert(AccessibleLabel(format!("{} при импорте", setting.title())));
+        control_hints::attach(&mut commands, button, setting.hint());
+        button
+    });
     let progress = node(
         &mut commands,
         unwrap,
@@ -890,6 +898,7 @@ pub(super) fn setup(
         resolution,
         padding,
         detect_udim,
+        import_settings,
         auto,
         cancel,
         selection,
@@ -1308,6 +1317,9 @@ pub(super) fn refresh(
         &children,
         &mut texts,
     );
+    for (entity, setting) in ui.import_settings.into_iter().zip(super::ImportSetting::ALL) {
+        label(entity, &uv.import_label(setting), &children, &mut texts);
+    }
     label(
         ui.auto,
         if uv

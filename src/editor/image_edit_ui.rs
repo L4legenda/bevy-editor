@@ -52,7 +52,7 @@ pub(in crate::editor) struct EditUi {
     size_group: Entity,
     model_tools: Entity,
     model_pose: Entity,
-    model_pose_reset: Entity,
+    pose_bar: Entity,
     model_overlay: super::super::model_transform::Overlay,
     brush_rail: Entity,
     size_button: Entity,
@@ -443,6 +443,81 @@ pub(in crate::editor) fn input(
         .id()
 }
 
+/// Floating strip of one-click poses and side edits under the canvas.
+fn pose_bar(commands: &mut Commands, canvas: Entity, font: &Handle<Font>) -> Entity {
+    use super::PoseEdit;
+    use crate::editor::image_reference::rig::Preset;
+    let bar = node(
+        commands,
+        canvas,
+        Node {
+            position_type: PositionType::Absolute,
+            display: Display::None,
+            left: px(0),
+            right: px(0),
+            bottom: px(14),
+            justify_content: JustifyContent::Center,
+            ..row(0.0)
+        },
+    );
+    commands.entity(bar).insert((Pickable::IGNORE, ZIndex(15)));
+    let strip = surface(
+        commands,
+        bar,
+        Node {
+            padding: UiRect::all(px(5)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(8)),
+            ..row(4.0)
+        },
+        PANEL,
+    );
+    commands.entity(strip).insert(BorderColor::all(EDGE));
+    let caption = text(commands, strip, font, "Пресеты", 11.0, MUTED);
+    commands.entity(caption).entry::<Node>().and_modify(|mut n| {
+        n.margin = UiRect::horizontal(px(5));
+    });
+    let item = |commands: &mut Commands, label: &str, edit: PoseEdit| {
+        let item = button(
+            commands,
+            strip,
+            font,
+            label,
+            Action::ImageEdit(EditAction::ModelPoseEdit(edit)),
+            Look::Tool,
+        );
+        commands
+            .entity(item)
+            .insert(CanvasControl)
+            .entry::<Node>()
+            .and_modify(|mut node| {
+                node.height = px(30);
+                node.padding = UiRect::horizontal(px(9));
+            });
+    };
+    for preset in Preset::ALL {
+        item(commands, preset.label(), PoseEdit::Preset(preset));
+    }
+    commands.spawn((
+        Node {
+            width: px(1),
+            height: px(22),
+            margin: UiRect::horizontal(px(4)),
+            ..default()
+        },
+        BackgroundColor(EDGE),
+        ChildOf(strip),
+    ));
+    for (label, edit) in [
+        ("Отразить", PoseEdit::Mirror),
+        ("На другую сторону", PoseEdit::CopySide),
+        ("Сбросить сустав", PoseEdit::ResetJoint),
+    ] {
+        item(commands, label, edit);
+    }
+    bar
+}
+
 pub(super) fn tool_node() -> Node {
     Node {
         width: px(36),
@@ -780,36 +855,16 @@ pub(in crate::editor) fn setup(
         ));
         icons::themed(commands, item, glyph, 18.0);
     }
-    let model_pose = button(
+    let model_pose = control(
         commands,
         model_tools,
-        font_handle,
-        "Поза",
         Action::ImageEdit(EditAction::ModelPose),
-        Look::Tool,
-    );
-    commands
-        .entity(model_pose)
-        .insert(CanvasControl)
-        .entry::<Node>()
-        .and_modify(|mut node| {
-            node.width = px(38);
-            node.height = px(36);
-            node.padding = UiRect::horizontal(px(2));
-            node.justify_content = JustifyContent::Center;
-        });
-    let model_pose_reset = control(
-        commands,
-        model_tools,
-        Action::ImageEdit(EditAction::ModelPoseReset),
         Look::Tool,
         tool_node(),
     );
-    icons::themed(commands, model_pose_reset, icons::Glyph::Refresh, 18.0);
-    commands.entity(model_pose_reset).insert((
-        CanvasControl,
-        AccessibleLabel("Сбросить позу".into()),
-    ));
+    commands.entity(model_pose).insert((CanvasControl, AccessibleLabel("Поза".into())));
+    icons::themed(commands, model_pose, icons::Glyph::Pose, 18.0);
+    let pose_bar = pose_bar(commands, canvas, font_handle);
     let raster_tools = node(commands, tools, column(6.0));
     super::selection_ui::setup(commands, raster_tools, toolbar, canvas, root, font_handle);
     let paint_group = node(
@@ -1076,7 +1131,7 @@ pub(in crate::editor) fn setup(
         size_group,
         model_tools,
         model_pose,
-        model_pose_reset,
+        pose_bar,
         model_overlay,
         brush_rail,
         size_button,
@@ -1464,7 +1519,7 @@ pub(in crate::editor) fn refresh(
         (ui.model_tools, model_active),
         (ui.model_pose, model_active && viewer.edit.model_has_rig),
         (
-            ui.model_pose_reset,
+            ui.pose_bar,
             model_active && viewer.edit.model_has_rig && viewer.edit.model_posing,
         ),
         (

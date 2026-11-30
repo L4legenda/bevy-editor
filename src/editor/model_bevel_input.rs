@@ -121,6 +121,24 @@ impl Gesture {
         Some(gesture)
     }
 
+    pub(super) fn bevel_drag(
+        doc: &Document,
+        model: usize,
+        cursor: Vec2,
+        direction: Vec2,
+    ) -> Option<Self> {
+        let mut gesture = Self::bevel(doc, model, false)?;
+        gesture.drag = true;
+        let preview = gesture.bevel.as_mut()?;
+        preview.previous_cursor = Some(cursor);
+        preview.motion = direction;
+        Some(gesture)
+    }
+
+    pub(super) fn bevel_drag_cursor(&self) -> Option<Vec2> {
+        self.bevel.as_ref().filter(|_| self.drag)?.previous_cursor
+    }
+
     pub(in crate::editor) fn adjust_bevel(
         doc: &Document,
         model: usize,
@@ -373,8 +391,17 @@ pub(super) fn update<'a>(
             gesture.typed.clear();
         }
     }
-    if canvas_input {
-        preview.wheel += wheel;
+    // Blender's bevel modal map: wheel, PageUp/PageDown and numpad +/- change segments.
+    let key_steps = [KeyCode::PageUp, KeyCode::NumpadAdd]
+        .into_iter()
+        .filter(|&code| keys.just_pressed(code))
+        .count() as f32
+        - [KeyCode::PageDown, KeyCode::NumpadSubtract]
+            .into_iter()
+            .filter(|&code| keys.just_pressed(code))
+            .count() as f32;
+    if canvas_input || key_steps != 0.0 {
+        preview.wheel += if canvas_input { wheel } else { 0.0 } + key_steps;
         let steps = preview.wheel.trunc() as isize;
         if steps != 0 {
             preview.wheel -= steps as f32;
@@ -391,7 +418,7 @@ pub(super) fn update<'a>(
     }
     let width_type = preview.options.width_type;
     let (min, max) = preview.parameter.bounds(width_type, preview.options);
-    if !canvas_input {
+    if !canvas_input && !gesture.drag {
         preview.previous_cursor = None;
     } else if let Some(previous) = preview.previous_cursor.replace(cursor) {
         let pose = view_pose(viewer);
@@ -471,7 +498,8 @@ pub(super) fn update<'a>(
         }
         let confirm = std::mem::take(&mut preview.confirm_requested)
             || keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
-            || (!first && canvas_input && mouse.just_pressed(MouseButton::Left));
+            || (gesture.drag && !mouse.pressed(MouseButton::Left))
+            || (!gesture.drag && !first && canvas_input && mouse.just_pressed(MouseButton::Left));
         if confirm && preview.error.is_none() {
             if preview.options.amount == 0.0 {
                 let removed_last = preview.previous.is_some();
@@ -491,6 +519,9 @@ pub(super) fn update<'a>(
                 revision: doc.revision,
             });
         }
+    }
+    if gesture.drag && !mouse.pressed(MouseButton::Left) {
+        return Outcome::Cancel;
     }
     let label = if preview.vertices {
         "Фаска вершин"
@@ -512,8 +543,10 @@ pub(super) fn update<'a>(
             } else {
                 ""
             };
+            let drag = if gesture.drag { "отпустите — применить" } else { "ЛКМ/Enter — применить" };
             format!(
-                "{} {amount:.4}{suffix} · Сегменты {segments} · Профиль {profile}",
+                "{} {amount:.4}{suffix} · Сегменты {segments} · Профиль {profile} \
+                 — колесо/PgUp/PgDn: сегменты · Shift: точно · Ctrl: шаг · {drag} · ПКМ/Esc: отмена",
                 width_type.label()
             )
         }),
@@ -542,6 +575,12 @@ pub(super) fn draw_guide(
     let Some(anchor) = project(viewer, rect, gesture.pivot) else {
         return;
     };
+    if gesture.drag {
+        if rect.contains(cursor) {
+            draw_handle(viewer, rect, anchor, cursor, true, overlay);
+        }
+        return;
+    }
     let delta = anchor - cursor;
     let length = delta.length();
     if !rect.contains(cursor) || !length.is_finite() || length <= 4.0 {
@@ -570,4 +609,77 @@ pub(super) fn draw_guide(
         overlay.line(start, end, Color::srgb(0.09, 0.09, 0.12));
         distance += 7.0;
     }
+}
+
+pub(super) fn draw_handle(
+    viewer: &Viewer,
+    rect: Rect,
+    center: Vec2,
+    handle: Vec2,
+    hot: bool,
+    overlay: &mut Gizmos<XrayGizmos>,
+) {
+    let color = if hot { Color::srgb(1.0, 0.94, 0.66) } else { Color::srgb(1.0, 0.80, 0.36) };
+    let at = |point| on_plane(viewer, rect, point);
+    overlay.line(at(center), at(handle), color);
+    for y in -8..=8 {
+        let y = y as f32;
+        let half_width = (81.0 - y * y).sqrt();
+        overlay.line(at(handle + Vec2::new(-half_width, y)), at(handle + Vec2::new(half_width, y)), color);
+    }
+}
+
+/// Outward bevel direction in mesh space, like Blender's edge normal: each
+/// selected edge contributes the bisector of the faces meeting on it, which
+/// points away from the solid at the corner the bevel cuts off. Vertices use the
+/// mean normal of the faces around them; faces use their own normals.
+pub(in crate::editor) fn bevel_normal(
+    mesh: &crate::editor::model_mesh::Geometry,
+    selection: &crate::editor::model_mesh::Selection,
+) -> Option<Vec3> {
+    use crate::editor::model_mesh::{Edge, Element};
+    let face_normal = |index: usize| {
+        mesh.faces.get(index).and_then(|face| mesh.normal(face).try_normalize())
+    };
+    let contributions: Vec<Vec3> = match selection.kind {
+        Element::Edge => {
+            let adjacency = mesh.edges();
+            selection
+                .edges
+                .iter()
+                .filter_map(|edge| {
+                    adjacency
+                        .get(&Edge::new(edge.0, edge.1))?
+                        .iter()
+                        .filter_map(|&face| face_normal(face))
+                        .sum::<Vec3>()
+                        .try_normalize()
+                })
+                .collect()
+        }
+        Element::Vertex => {
+            let vertices = selection.selected_vertices(mesh);
+            let mut per_vertex = vec![Vec3::ZERO; mesh.positions.len()];
+            for (index, face) in mesh.faces.iter().enumerate() {
+                let Some(normal) = face_normal(index) else { continue };
+                for corner in &face.corners {
+                    if vertices.contains(&corner.vertex) {
+                        per_vertex[corner.vertex] += normal;
+                    }
+                }
+            }
+            vertices
+                .iter()
+                .filter_map(|&vertex| per_vertex.get(vertex)?.try_normalize())
+                .collect()
+        }
+        Element::Face => selection.faces.iter().filter_map(|&face| face_normal(face)).collect(),
+    };
+    // Opposite edges cancel out. Fall back to the first one rather than to an
+    // arbitrary screen direction.
+    contributions
+        .iter()
+        .sum::<Vec3>()
+        .try_normalize()
+        .or_else(|| contributions.first().copied())
 }

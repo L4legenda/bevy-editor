@@ -168,6 +168,8 @@ mod tests {
             active: Some(0),
             selected: [0].into(),
             selection: default(),
+            armature: default(),
+            bones: default(),
         };
         let viewer = Viewer {
             distance: 5.0,

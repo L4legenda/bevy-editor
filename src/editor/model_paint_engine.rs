@@ -1626,7 +1626,7 @@ pub(in crate::editor::ui::model_viewer) struct VisibleControls<'w, 's> {
 }
 
 impl VisibleControls<'_, '_> {
-    pub(super) fn contains(&self, point: Vec2) -> bool {
+    pub(in crate::editor::ui::model_viewer) fn contains(&self, point: Vec2) -> bool {
         self.controls.iter().any(|(node, transform, clip, visibility)| {
             let physical = point / node.inverse_scale_factor();
             !node.is_empty()

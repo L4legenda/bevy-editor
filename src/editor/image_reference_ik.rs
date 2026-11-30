@@ -2,20 +2,20 @@
 //! ordinary local rotation offsets, shared with the rotation rings.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::editor) enum Effector {
     Hand,
     Foot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Segment {
+pub(super) enum Segment {
     Upper,
     Middle,
     Tip,
 }
 
-fn role(name: &str) -> Option<(Effector, Segment)> {
+pub(super) fn role(name: &str) -> Option<(Effector, Segment)> {
     use Effector::*;
     use Segment::*;
     let part = |name: &str| {
@@ -50,8 +50,8 @@ fn role(name: &str) -> Option<(Effector, Segment)> {
 
 pub(super) struct Limb {
     pub(super) kind: Effector,
-    upper: usize,
-    middle: usize,
+    pub(super) upper: usize,
+    pub(super) middle: usize,
     pub(super) tip: usize,
 }
 
@@ -88,14 +88,14 @@ impl Limb {
     }
 }
 
-struct JointRotation {
-    key: String,
-    basis: Quat,
-    initial: Quat,
+pub(super) struct JointRotation {
+    pub(super) key: String,
+    pub(super) basis: Quat,
+    pub(super) initial: Quat,
 }
 
 impl JointRotation {
-    fn write(&self, inherited: Quat, desired: Quat, rotations: &mut Rotations) {
+    pub(super) fn write(&self, inherited: Quat, desired: Quat, rotations: &mut Rotations) {
         let mut offset =
             ((inherited * self.basis).inverse() * desired * self.basis * self.initial).normalize();
         // Both signs describe the same rotation. Retain the starting sign

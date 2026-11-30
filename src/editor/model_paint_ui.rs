@@ -2766,7 +2766,12 @@ pub(in crate::editor::ui::model_viewer) fn refresh(
         ui.content
     };
     if ui.canvas_parent != canvas_parent {
-        commands.entity(ui.canvas).insert(ChildOf(canvas_parent));
+        if canvas_parent == ui.content {
+            // The 3D view leads the split row; appending it would put the UV pane on its left.
+            commands.entity(ui.content).insert_children(0, &[ui.canvas]);
+        } else {
+            commands.entity(ui.canvas).insert(ChildOf(canvas_parent));
+        }
         ui.canvas_parent = canvas_parent;
     }
     let workspace_parent = if custom_workspace { ui.side } else { ui.content };
