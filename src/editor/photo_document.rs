@@ -16,12 +16,15 @@ pub(super) const MAX_PIXELS: u64 = 16_777_216;
 pub(super) const MAX_LAYERS: usize = 4096;
 const HISTORY: usize = 32;
 
+#[path = "photo_animation.rs"]
+mod animation;
 #[path = "photo_layers.rs"]
 mod layers;
 #[path = "photo_libraries.rs"]
 mod libraries;
 #[path = "photo_selection.rs"]
 mod selection;
+pub(super) use animation::{LoadedFrames, Timing};
 pub(super) use libraries::LayerLibraries;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +66,31 @@ pub(super) struct Snapshot {
     revision: u64,
 }
 
+/// One animation frame parked outside the live document: its pixels, layer
+/// selection and its own undo timeline.
+pub(super) struct FrameState {
+    snapshot: Snapshot,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The revision last written to disk; 0 for a frame never saved.
+    saved: u64,
+}
+
+impl FrameState {
+    pub fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+    pub fn dirty(&self) -> bool {
+        self.snapshot.revision != self.saved
+    }
+    pub fn mark_saved(&mut self, revision: u64) {
+        self.saved = revision;
+    }
+    pub fn document(&self) -> &Document {
+        &self.snapshot.document
+    }
+}
+
 pub(super) struct LayerMove {
     before: Snapshot,
     evicted: Option<Snapshot>,
@@ -95,9 +123,18 @@ impl PhotoDocument {
     pub fn load(source: &Path) -> Result<Self, String> {
         Self::load_indexed(source, None)
     }
+    #[cfg(test)]
     pub fn load_indexed(source: &Path, root: Option<&Path>) -> Result<Self, String> {
+        Self::load_with_frames(source, root).map(|(doc, _)| doc)
+    }
+    /// Loads the document and, for an animated `.pcraft`, its other frames.
+    pub fn load_with_frames(
+        source: &Path,
+        root: Option<&Path>,
+    ) -> Result<(Self, Option<LoadedFrames>), String> {
         source_format(source)?;
         let native = sidecar(source);
+        let mut frames = None;
         let document = if native.exists() {
             let limits = photocraft_format::LoadOptions {
                 max_canvas_pixels: MAX_PIXELS,
@@ -106,9 +143,9 @@ impl PhotoDocument {
                 max_blob_bytes: 128 << 20,
                 ..Default::default()
             };
-            let document = photocraft_format::load_path_with(&native, &limits)
-                .map_err(|e| format!("Не удалось открыть {}: {e}", native.display()))?;
+            let (document, loaded) = animation::load(&native, &limits)?;
             validate(&document)?;
+            frames = loaded;
             if image::ImageFormat::from_path(&document.name).is_ok()
                 && !document
                     .name
@@ -186,24 +223,27 @@ impl PhotoDocument {
             .map(|(_, _, l)| l.id)
             .into_iter()
             .collect();
-        Ok(Self {
-            document,
-            active,
-            selected,
-            mask_target: false,
-            filter_target: false,
-            mask_view: None,
-            view_revision: 0,
-            tool_colors: ([0.0, 0.0, 0.0, 1.0], [1.0; 4]),
-            engine: None,
-            parents: Vec::new(),
-            revision: 1,
-            saved_revision: 1,
-            next_revision: 2,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            damage: None,
-        })
+        Ok((
+            Self {
+                document,
+                active,
+                selected,
+                mask_target: false,
+                filter_target: false,
+                mask_view: None,
+                view_revision: 0,
+                tool_colors: ([0.0, 0.0, 0.0, 1.0], [1.0; 4]),
+                engine: None,
+                parents: Vec::new(),
+                revision: 1,
+                saved_revision: 1,
+                next_revision: 2,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                damage: None,
+            },
+            frames,
+        ))
     }
 
     pub fn dirty(&self) -> bool {
@@ -296,6 +336,81 @@ impl PhotoDocument {
             self.undo.push(self.snapshot());
             self.restore(snapshot);
         }
+    }
+    /// A copy of the live frame with an independent history.
+    pub fn frame_copy(&mut self) -> FrameState {
+        let mut snapshot = self.snapshot();
+        snapshot.revision = self.next_revision;
+        self.next_revision += 1;
+        FrameState {
+            snapshot,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: 0,
+        }
+    }
+    /// A frame that shares the document's identity and size but holds one empty layer.
+    pub fn blank_frame(&mut self, name: &str) -> FrameState {
+        let mut document = self.document.clone();
+        let layer = Layer::new(
+            name,
+            LayerContent::Raster(Surface::new(document.pixel_format())),
+        );
+        let id = layer.id;
+        document.layers = vec![layer];
+        document.selection = None;
+        let revision = self.next_revision;
+        self.next_revision += 1;
+        FrameState {
+            snapshot: Snapshot {
+                document,
+                active: 0,
+                selected: vec![id],
+                mask_target: false,
+                filter_target: false,
+                revision,
+            },
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: 0,
+        }
+    }
+    /// A frame loaded from disk, parked with a fresh revision that counts as saved.
+    pub fn parked_frame(&mut self, mut document: Document) -> FrameState {
+        document.id = self.document.id;
+        let walk = document.walk();
+        let active = walk.len().saturating_sub(1);
+        let selected = walk.get(active).map(|(_, _, l)| l.id).into_iter().collect();
+        drop(walk);
+        let revision = self.next_revision;
+        self.next_revision += 1;
+        FrameState {
+            snapshot: Snapshot {
+                document,
+                active,
+                selected,
+                mask_target: false,
+                filter_target: false,
+                revision,
+            },
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: revision,
+        }
+    }
+    /// Shows `frame` in the live document and returns the frame it replaced.
+    pub fn swap_frame(&mut self, frame: FrameState) -> FrameState {
+        let parked = FrameState {
+            snapshot: self.snapshot(),
+            undo: std::mem::replace(&mut self.undo, frame.undo),
+            redo: std::mem::replace(&mut self.redo, frame.redo),
+            saved: std::mem::replace(&mut self.saved_revision, frame.saved),
+        };
+        self.restore(frame.snapshot);
+        if self.mask_view.take().is_some() {
+            self.view_revision += 1;
+        }
+        parked
     }
     pub fn add_layer(&mut self) {
         let _ = self.layer_command("layer.new.layer", serde_json::json!({}));
@@ -645,24 +760,8 @@ pub(super) fn render_preview(
     image
 }
 
-pub(super) fn composite_region(doc: &Document, rect: Rect) -> Rgba8Image {
-    let rect = rect.intersect(&Rect::from_size(doc.size));
-    if rect.is_empty() {
-        return Rgba8Image::new(0, 0);
-    }
-    photocraft_compose::render(doc, rect).to_rgba8()
-}
-
-pub(super) fn save(source: &Path, document: &Document) -> Result<(), String> {
-    if !source.is_file() {
-        return Err(
-            "Исходное изображение перемещено или удалено. Восстановите его перед сохранением."
-                .into(),
-        );
-    }
-    validate(document)?;
-    let format = source_format(source)?;
-    let image = composite(document);
+/// Encodes the source image file from the flattened first frame.
+fn encode_source(format: ImageFormat, image: &Rgba8Image) -> Result<Vec<u8>, String> {
     let preview = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())
         .ok_or("Некорректные пиксели изображения")?;
     let mut encoded = Cursor::new(Vec::new());
@@ -686,24 +785,85 @@ pub(super) fn save(source: &Path, document: &Document) -> Result<(), String> {
             .write_to(&mut encoded, format)
             .map_err(|e| e.to_string())?;
     }
+    Ok(encoded.into_inner())
+}
+
+pub(super) fn composite_region(doc: &Document, rect: Rect) -> Rgba8Image {
+    let rect = rect.intersect(&Rect::from_size(doc.size));
+    if rect.is_empty() {
+        return Rgba8Image::new(0, 0);
+    }
+    photocraft_compose::render(doc, rect).to_rgba8()
+}
+
+#[cfg(test)]
+pub(super) fn save(source: &Path, document: &Document) -> Result<(), String> {
+    save_frames(source, std::slice::from_ref(document), None, false)
+}
+
+/// Writes the source image (the first frame) and the `.pcraft`. With more than one frame the
+/// bundle also carries the other frames; their tiles share one content-addressed pool.
+pub(super) fn save_frames(
+    source: &Path,
+    frames: &[Document],
+    timing: Option<animation::Timing>,
+    first_unchanged: bool,
+) -> Result<(), String> {
+    let document = frames.first().ok_or("Нет кадров для сохранения")?;
+    for frame in &frames[1..] {
+        validate(frame)?;
+        if frame.size != document.size {
+            return Err("Кадры анимации должны совпадать по размеру".into());
+        }
+    }
+    if !source.is_file() {
+        return Err(
+            "Исходное изображение перемещено или удалено. Восстановите его перед сохранением."
+                .into(),
+        );
+    }
+    validate(document)?;
+    let format = source_format(source)?;
     let mut native_document = document.clone();
     native_document.name = source
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let native = photocraft_format::save_to_bytes(
-        &native_document,
-        &photocraft_format::SaveOptions {
-            full_composite: Some(image),
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    // Encode both outputs before replacing either file. A failed second replace
-    // restores the previous sidecar; the source remains untouched on that failure.
     let native_path = sidecar(source);
     let previous = std::fs::read(&native_path).map_err(|e| e.to_string())?;
+    // A first frame unchanged since the last save keeps its flattened image: the source file
+    // is left as it is and the bundle takes the previous full composite without encoding it.
+    let kept = first_unchanged
+        .then(|| photocraft_format::read_full_composite(&previous).ok().flatten())
+        .flatten();
+    let pack = |options| {
+        // Objects unchanged since the last save are copied from it rather than compressed again.
+        animation::pack(&native_document, &frames[1..], timing, options, Some(&previous))
+    };
+    let (encoded, native) = if let Some(png) = kept {
+        let options = photocraft_format::SaveOptions {
+            full_composite_png: Some(png),
+            ..Default::default()
+        };
+        (None, pack(options)?)
+    } else {
+        let image = composite(document);
+        // The source file encodes on its own thread while the bundle is packed.
+        let (encoded, native) = std::thread::scope(|scope| {
+            let encoded = scope.spawn(|| encode_source(format, &image));
+            let native = pack(photocraft_format::SaveOptions {
+                full_composite: Some(image.clone()),
+                ..Default::default()
+            });
+            let encoded = encoded
+                .join()
+                .map_err(|_| "Сбой кодирования изображения".to_owned())
+                .and_then(|result| result);
+            (encoded, native)
+        });
+        (Some(encoded?), native?)
+    };
     let archive = photocraft_format::zip::ZipReader::new(&previous).map_err(|e| e.to_string())?;
     let manifest = archive
         .read_by_name("manifest.json", 32 << 20)
@@ -714,7 +874,9 @@ pub(super) fn save(source: &Path, document: &Document) -> Result<(), String> {
         return Err("Файл слоёв в папке назначения принадлежит другому документу".into());
     }
     photocraft_format::atomic_write(&native_path, &native).map_err(|e| e.to_string())?;
-    if let Err(error) = photocraft_format::atomic_write(source, encoded.get_ref()) {
+    if let Some(encoded) = encoded
+        && let Err(error) = photocraft_format::atomic_write(source, &encoded)
+    {
         if let Err(rollback) = photocraft_format::atomic_write(&native_path, &previous) {
             return Err(format!(
                 "Не удалось обновить изображение: {error}. Слои сохранены в .pcraft; восстановление предыдущей версии: {rollback}"

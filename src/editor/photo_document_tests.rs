@@ -34,6 +34,206 @@ fn bucket_replaces_antialiased_stroke_without_repainting_neighboring_colors() {
 }
 
 #[test]
+fn animation_frames_keep_their_own_pixels_and_history() {
+    let fixture = Fixture::new();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 10, 10, 255]))
+        .save(&fixture.0)
+        .unwrap();
+    let mut doc = PhotoDocument::load(&fixture.0).unwrap();
+    let first = doc.composite().pixels;
+    let blank = doc.blank_frame("Кадр 2");
+    let parked = doc.swap_frame(blank);
+    assert!(doc.composite().pixels.chunks_exact(4).all(|p| p[3] == 0));
+    assert_eq!(doc.document.id, parked.snapshot.document.id);
+    assert!(doc.fill(1, 1, [0.0, 0.0, 1.0, 1.0]).unwrap());
+    let second = doc.composite().pixels;
+    assert!(doc.can_undo());
+    let parked = doc.swap_frame(parked);
+    assert_eq!(doc.composite().pixels, first);
+    assert!(!doc.can_undo());
+    let copy = doc.frame_copy();
+    assert_ne!(copy.revision(), doc.revision);
+    doc.swap_frame(parked);
+    assert_eq!(doc.composite().pixels, second);
+    doc.undo();
+    assert!(doc.composite().pixels.chunks_exact(4).all(|p| p[3] == 0));
+}
+
+#[test]
+fn animation_frames_roundtrip_in_one_pcraft_and_share_identical_tiles() {
+    let fixture = Fixture::new();
+    image::RgbaImage::from_fn(300, 300, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]))
+        .save(&fixture.0)
+        .unwrap();
+    let mut doc = PhotoDocument::load(&fixture.0).unwrap();
+    let first = doc.composite().pixels;
+    let copy = doc.frame_copy();
+    let copy_doc = copy.document().clone();
+    assert!(doc.fill(0, 0, [0.0, 0.0, 1.0, 1.0]).unwrap());
+    let edited = doc.composite().pixels;
+    let frames = vec![copy_doc.clone(), copy_doc, doc.document.clone()];
+    let tiles = |bytes: &[u8]| {
+        photocraft_format::zip::ZipReader::new(bytes)
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| e.name.starts_with("tiles/"))
+            .count()
+    };
+    save_frames(&fixture.0, &frames[..1], None, false).unwrap();
+    let still = tiles(&std::fs::read(sidecar(&fixture.0)).unwrap());
+    save_frames(&fixture.0, &frames[..2], Some(Timing { fps: 8, current: 1 }), false).unwrap();
+    let doubled = tiles(&std::fs::read(sidecar(&fixture.0)).unwrap());
+    assert_eq!(still, doubled, "an identical frame adds no tiles");
+    save_frames(&fixture.0, &frames, Some(Timing { fps: 8, current: 2 }), false).unwrap();
+    let bytes = std::fs::read(sidecar(&fixture.0)).unwrap();
+    // The edited frame's new tiles go to a pack, not to separate entries.
+    assert_eq!(tiles(&bytes), still);
+    let archive = photocraft_format::zip::ZipReader::new(&bytes).unwrap();
+    assert!(archive.find("animation/pack-1.bin").is_some());
+    assert!(archive.find("animation/pack-2.bin").is_none());
+    // An unchanged first frame keeps the source file and the embedded full composite.
+    let source = std::fs::read(&fixture.0).unwrap();
+    let full = photocraft_format::read_full_composite(&bytes).unwrap().unwrap();
+    std::fs::write(&fixture.0, b"left alone").unwrap();
+    save_frames(&fixture.0, &frames, Some(Timing { fps: 8, current: 2 }), true).unwrap();
+    assert_eq!(std::fs::read(&fixture.0).unwrap(), b"left alone");
+    std::fs::write(&fixture.0, &source).unwrap();
+    let bytes = std::fs::read(sidecar(&fixture.0)).unwrap();
+    assert_eq!(photocraft_format::read_full_composite(&bytes).unwrap().unwrap(), full);
+    // Readers without animation support see the first frame.
+    let plain = photocraft_format::load_from_bytes(&bytes).unwrap();
+    assert_eq!(composite(&plain).pixels, first);
+    let (mut loaded, frames) = PhotoDocument::load_with_frames(&fixture.0, None).unwrap();
+    let frames = frames.unwrap();
+    assert_eq!(frames.timing, Timing { fps: 8, current: 2 });
+    assert_eq!(frames.extra.len(), 2);
+    assert_eq!(loaded.composite().pixels, first);
+    assert_eq!(composite(&frames.extra[1]).pixels, edited);
+    // Identical frames load as one shared, copy-on-write copy of each tile.
+    let raster = |doc: &Document| match &doc.layers[0].content {
+        LayerContent::Raster(surface) => surface.tile(photocraft_geom::TileCoord::new(0, 0)).unwrap().clone(),
+        _ => panic!("raster layer"),
+    };
+    assert!(std::sync::Arc::ptr_eq(&raster(&loaded.document), &raster(&frames.extra[0])));
+    let parked = loaded.parked_frame(frames.extra[1].clone());
+    assert!(!parked.dirty());
+    assert_eq!(parked.document().id, loaded.document.id);
+}
+
+#[test]
+fn animation_packs_split_by_object_count_and_load_back() {
+    let fixture = Fixture::new();
+    image::RgbaImage::from_fn(600, 600, |x, y| image::Rgba([(x % 251) as u8, (y % 241) as u8, 30, 255]))
+        .save(&fixture.0)
+        .unwrap();
+    let mut doc = PhotoDocument::load(&fixture.0).unwrap();
+    let mut frames = vec![doc.document.clone()];
+    let mut expected = vec![doc.composite().pixels];
+    for (index, color) in [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(doc.fill(index as i32 * 7, 3, color).unwrap());
+        frames.push(doc.document.clone());
+        expected.push(doc.composite().pixels);
+    }
+    let mut first = frames[0].clone();
+    first.name = fixture.0.file_name().unwrap().to_string_lossy().into_owned();
+    let bytes = animation::pack_with(
+        &first,
+        &frames[1..],
+        Some(Timing { fps: 24, current: 0 }),
+        Default::default(),
+        None,
+        animation::PackLimits { bytes: 1 << 30, objects: 1 },
+    )
+    .unwrap();
+    let archive = photocraft_format::zip::ZipReader::new(&bytes).unwrap();
+    let packs = archive
+        .entries
+        .iter()
+        .filter(|e| e.name.ends_with(".bin"))
+        .count();
+    assert!(packs >= 3, "small limits split the objects into several packs: {packs}");
+    std::fs::write(sidecar(&fixture.0), &bytes).unwrap();
+    let (loaded, extra) = PhotoDocument::load_with_frames(&fixture.0, None).unwrap();
+    let extra = extra.unwrap();
+    assert_eq!(loaded.composite().pixels, expected[0]);
+    assert_eq!(extra.extra.len(), 3);
+    for (frame, pixels) in extra.extra.iter().zip(&expected[1..]) {
+        assert_eq!(&composite(frame).pixels, pixels);
+    }
+}
+
+#[test]
+fn a_second_save_reuses_verified_objects_and_recompresses_damaged_ones() {
+    let fixture = Fixture::new();
+    image::RgbaImage::from_fn(520, 520, |x, y| image::Rgba([(x * 7 % 256) as u8, (y * 13 % 256) as u8, ((x ^ y) % 256) as u8, 255]))
+        .save(&fixture.0)
+        .unwrap();
+    let doc = PhotoDocument::load(&fixture.0).unwrap();
+    let opts = photocraft_format::SaveOptions::default();
+    let (previous, first) = photocraft_format::PcraftWriter::new().save_zip(&doc.document, &opts).unwrap();
+    assert!(first.tiles_written > 1);
+    let archive = photocraft_format::zip::ZipReader::new(&previous).unwrap();
+    let lookup = |path: &str| archive.read_by_name(path, usize::MAX).ok();
+    let (_, again) = photocraft_format::PcraftWriter::new()
+        .save_zip_reusing(&doc.document, &opts, &lookup)
+        .unwrap();
+    assert_eq!((again.tiles_written, again.tiles_reused), (0, first.tiles_written));
+    // Bytes that do not decode to the object's content are never copied.
+    let damaged = |path: &str| {
+        let mut data = archive.read_by_name(path, usize::MAX).ok()?;
+        if path.starts_with("tiles/") {
+            let middle = data.len() / 2;
+            data[middle] ^= 0x55;
+        }
+        Some(data)
+    };
+    let (bytes, repaired) = photocraft_format::PcraftWriter::new()
+        .save_zip_reusing(&doc.document, &opts, &damaged)
+        .unwrap();
+    assert_eq!(repaired.tiles_written, first.tiles_written);
+    let reloaded = photocraft_format::load_from_bytes(&bytes).unwrap();
+    assert_eq!(composite(&reloaded).pixels, doc.composite().pixels);
+}
+
+#[test]
+#[ignore = "timing report: cargo test --release --lib animation_save_timing -- --ignored --nocapture"]
+fn animation_save_timing() {
+    let fixture = Fixture::new();
+    image::RgbaImage::from_fn(2048, 2048, |x, y| {
+        let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) >> 7;
+        image::Rgba([n as u8, (n >> 8) as u8, (x / 8) as u8, 255])
+    })
+    .save(&fixture.0)
+    .unwrap();
+    let mut doc = PhotoDocument::load(&fixture.0).unwrap();
+    let mut frames = vec![doc.document.clone()];
+    for index in 0..23 {
+        assert!(doc.fill(index * 80, index * 80, [1.0, 0.0, 0.0, 1.0]).unwrap());
+        frames.push(doc.document.clone());
+    }
+    let timing = Some(Timing { fps: 12, current: 0 });
+    let started = std::time::Instant::now();
+    save_frames(&fixture.0, &frames, timing, false).unwrap();
+    let cold = started.elapsed();
+    let started = std::time::Instant::now();
+    save_frames(&fixture.0, &frames, timing, false).unwrap();
+    let warm = started.elapsed();
+    let started = std::time::Instant::now();
+    save_frames(&fixture.0, &frames, timing, true).unwrap();
+    let kept = started.elapsed();
+    let size = std::fs::metadata(sidecar(&fixture.0)).unwrap().len();
+    let started = std::time::Instant::now();
+    let (_, loaded) = PhotoDocument::load_with_frames(&fixture.0, None).unwrap();
+    let load = started.elapsed();
+    assert_eq!(loaded.unwrap().extra.len(), 23);
+    println!("24 frames 2048²: first save {cold:?}, repeat save {warm:?}, repeat save with first frame unchanged {kept:?}, load {load:?}, .pcraft {} KiB", size / 1024);
+}
+
+#[test]
 fn shared_layer_libraries_preserve_pattern_pixels_styles_and_effect_defaults() {
     let fixture = Fixture::new();
     let mut source = PhotoDocument::load(&fixture.0).unwrap();

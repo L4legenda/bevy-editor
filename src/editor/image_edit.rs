@@ -31,6 +31,8 @@ pub(in crate::editor) mod layers;
 pub(in crate::editor) mod selection;
 #[path = "image_selection_ui.rs"]
 pub(in crate::editor) mod selection_ui;
+#[path = "image_animation.rs"]
+pub(in crate::editor) mod animation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::editor) enum EraserMode {
@@ -112,6 +114,7 @@ pub(in crate::editor) enum EditAction {
     ResetColors,
     AddSwatch,
     Selection(selection::SelectionAction),
+    Animation(animation::AnimationAction),
 }
 
 struct Session {
@@ -120,6 +123,7 @@ struct Session {
     opacity_preview: Option<OpacityPreview>,
     rendered: Option<(u64, u64)>,
     prepared: Option<(u64, u64, photocraft_raster::Rgba8Image)>,
+    frames: animation::Frames,
 }
 /// The main thread keeps the document authoritative. A gesture owns one worker and
 /// one reduced document; queued slider positions collapse into the newest revision.
@@ -204,11 +208,12 @@ impl OpacityPreview {
 struct Opening {
     id: usize,
     path: PathBuf,
-    task: Task<Result<PhotoDocument, String>>,
+    task: Task<Result<(PhotoDocument, Option<photo_document::LoadedFrames>), String>>,
 }
 struct Saving {
     id: usize,
     revision: u64,
+    frames: Vec<Option<u64>>,
     task: Task<Result<(), String>>,
 }
 enum Gesture {
@@ -275,6 +280,7 @@ pub(in crate::editor) struct State {
     pub color_picker: Option<color::Picker>,
     pub color_dragging: bool,
     pub swatches: Vec<[f32; 4]>,
+    pub animation: animation::Settings,
 }
 
 impl State {
@@ -338,6 +344,7 @@ impl State {
             EditAction::GradientTransparent => self.gradient.transparent,
             EditAction::GradientReverse => self.gradient.reverse,
             EditAction::Selection(action) => self.selection.active(action, self.tool),
+            EditAction::Animation(action) => animation::active(self, action, id),
             EditAction::View => !self.editing(id),
             EditAction::Edit => self.editing(id),
             EditAction::Tool(tool) => self.tool == tool,
@@ -559,9 +566,13 @@ impl State {
                 self.editing(id) && doc.is_some_and(|d| d.document.selection.is_some())
             }
             EditAction::Selection(_) => self.editing(id),
+            EditAction::Animation(action) => animation::available(self, action, id),
             EditAction::Menu | EditAction::View | EditAction::Edit => true,
             EditAction::Save => {
                 doc.is_some_and(PhotoDocument::dirty)
+                    || id
+                        .and_then(|id| self.sessions.get(&id))
+                        .is_some_and(|s| s.frames.dirty())
                     || self
                         .selection
                         .transform
@@ -729,18 +740,28 @@ impl State {
             return;
         };
         let source = editor.root.join(&tab.path);
-        let mut document = session.doc.document.clone();
+        let (mut documents, timing) = session.frames.documents(&session.doc.document);
+        let animated = documents.len() > 1;
+        let first_unchanged = session.frames.first_unchanged(session.doc.dirty());
         let root = editor.root.clone();
         self.saving = Some(Saving {
             id,
             revision: session.doc.revision,
+            frames: session.frames.revisions(),
             task: AsyncComputeTaskPool::get().spawn(async move {
                 let index = crate::asset_registry::index(&root).map_err(|e| e.to_string())?;
-                crate::editor::image_reference::ModelReference::bind_layers(
-                    &mut document.layers,
-                    &index,
+                for document in &mut documents {
+                    crate::editor::image_reference::ModelReference::bind_layers(
+                        &mut document.layers,
+                        &index,
+                    )?;
+                }
+                photo_document::save_frames(
+                    &source,
+                    &documents,
+                    animated.then_some(timing),
+                    first_unchanged,
                 )?;
-                photo_document::save(&source, &document)?;
                 crate::asset_registry::scan::record_save(&root, &source)
                     .map_err(|e| format!("Изображение сохранено, ошибка обновления реестра: {e}"))
             }),
@@ -809,17 +830,19 @@ pub(super) fn update(
             .is_some_and(|tab| editor.root.join(&tab.path) == path)
         {
             match result {
-                Ok(doc) => {
-                    state.sessions.insert(
-                        id,
-                        Session {
-                            opacity_preview: None,
-                            doc,
-                            editing: true,
-                            rendered: None,
-                            prepared: None,
-                        },
-                    );
+                Ok((doc, loaded)) => {
+                    let mut session = Session {
+                        opacity_preview: None,
+                        doc,
+                        editing: true,
+                        rendered: None,
+                        prepared: None,
+                        frames: animation::Frames::default(),
+                    };
+                    if let Some(loaded) = loaded {
+                        animation::restore(&mut session, loaded);
+                    }
+                    state.sessions.insert(id, session);
                     state.error = None;
                     editor.status =
                         "Редактирование PhotoCraft · Ctrl+S — сохранить слои и изображение".into();
@@ -832,10 +855,13 @@ pub(super) fn update(
             }
         }
     }
-    if let Some((id, revision, result)) = state
+    if let Some((id, revision, frames, result)) = state
         .saving
         .as_mut()
-        .and_then(|job| block_on(poll_once(&mut job.task)).map(|r| (job.id, job.revision, r)))
+        .and_then(|job| {
+            block_on(poll_once(&mut job.task))
+                .map(|r| (job.id, job.revision, std::mem::take(&mut job.frames), r))
+        })
     {
         state.saving = None;
         match result {
@@ -843,10 +869,14 @@ pub(super) fn update(
                 state.error = None;
                 if let Some(session) = state.sessions.get_mut(&id) {
                     session.doc.saved_revision = revision;
+                    session.frames.mark_saved(&frames);
                 }
                 editor.status = "Сохранены слои .pcraft и исходное изображение".into();
                 if let Some(tab) = editor.image_tabs.iter_mut().find(|tab| tab.id == id) {
-                    tab.dirty = state.sessions.get(&id).is_some_and(|s| s.doc.dirty());
+                    tab.dirty = state
+                        .sessions
+                        .get(&id)
+                        .is_some_and(|s| s.doc.dirty() || s.frames.dirty());
                 }
                 browser.refresh(&mut editor.project);
                 match editor.pending {
@@ -956,6 +986,7 @@ pub(super) fn update(
                 | EditAction::SelectLayer(_)
                 | EditAction::Visible(_)
                 | EditAction::Opacity(..)
+                | EditAction::Animation(_)
         ) && state.selection.transform.is_some()
         {
             if !selection::finish_pending(state) {
@@ -973,6 +1004,10 @@ pub(super) fn update(
                 state.layers.ui_revision += 1;
             }
             EditAction::Selection(action) => selection::dispatch(state, id, action),
+            EditAction::Animation(action) if state.saving.is_none() => {
+                animation::dispatch(state, id, action);
+                viewer.gesture = None;
+            }
             EditAction::Undo if state.selection.transform.is_some() => {
                 selection::dispatch(state, id, selection::SelectionAction::Cancel)
             }
@@ -1018,7 +1053,7 @@ pub(super) fn update(
                         id,
                         path,
                         task: AsyncComputeTaskPool::get().spawn(async move {
-                            PhotoDocument::load_indexed(&source, Some(&asset_root))
+                            PhotoDocument::load_with_frames(&source, Some(&asset_root))
                         }),
                     });
                     editor.status = "Открытие редактора PhotoCraft…".into();
@@ -1306,7 +1341,10 @@ pub(super) fn update(
         layers::preview(state, id);
     }
     for tab in &mut editor.image_tabs {
-        tab.dirty = state.sessions.get(&tab.id).is_some_and(|s| s.doc.dirty())
+        tab.dirty = state
+            .sessions
+            .get(&tab.id)
+            .is_some_and(|s| s.doc.dirty() || s.frames.dirty())
             || state
                 .selection
                 .transform
@@ -1396,6 +1434,9 @@ pub(super) fn sync(
                         .map(|(_, _, image)| image)
                 })
                 .unwrap_or_else(|| session.doc.preview());
+            if exact && session.doc.mask_view.is_none() {
+                session.frames.remember(session.doc.revision, &composite);
+            }
             let size = UVec2::new(composite.width, composite.height);
             let decoded = if size.max_element() > MAX_TEXTURE {
                 let rgba = image::RgbaImage::from_raw(size.x, size.y, composite.pixels)

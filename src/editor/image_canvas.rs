@@ -69,6 +69,7 @@ impl Plugin for ImageCanvasPlugin {
         embedded_asset!(app, "image_canvas.wesl");
         app.add_plugins(UiMaterialPlugin::<CanvasMaterial>::default());
         app.add_plugins(super::gradient::GradientPlugin);
+        app.add_plugins(super::edit::animation::AnimationPlugin);
         super::overview::install(app);
         app.add_systems(
             Update,

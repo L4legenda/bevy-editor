@@ -96,6 +96,7 @@ pub(crate) enum Glyph {
     Check,
     Play,
     Stop,
+    Pause,
 }
 
 impl Glyph {
@@ -108,6 +109,9 @@ impl Glyph {
             }
             Self::Stop => {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>"#
+            }
+            Self::Pause => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1.5"/><rect x="14" y="4" width="5" height="16" rx="1.5"/></svg>"#
             }
             Self::Copy => include_str!("../../assets/icons/lucide/copy.svg"),
             Self::Lock => {

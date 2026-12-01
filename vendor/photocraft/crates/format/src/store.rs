@@ -179,8 +179,11 @@ fn png_tagged(img: &Rgba8Image, icc: Option<&[u8]>) -> Result<Vec<u8>> {
 
 fn previews(opts: &SaveOptions) -> Result<Vec<(&'static str, Vec<u8>)>> {
     let (full, (composite, thumbnail)) = beside(
-        opts.full_composite.is_some() && (opts.thumbnail.is_some() || opts.composite.is_some()),
-        || opts.full_composite.as_ref().map(|img| png_tagged(img, opts.full_composite_icc.as_deref())).transpose(),
+        opts.has_full_composite() && (opts.thumbnail.is_some() || opts.composite.is_some()),
+        || match &opts.full_composite_png {
+            Some(png) => Ok(Some(png.clone())),
+            None => opts.full_composite.as_ref().map(|img| png_tagged(img, opts.full_composite_icc.as_deref())).transpose(),
+        },
         || {
             beside(
                 opts.thumbnail.is_some() && opts.composite.is_some(),
@@ -458,6 +461,17 @@ pub(crate) fn load(src: &dyn ByteSource, opts: &LoadOptions) -> Result<Document>
 /// Admit native canvas dimensions and return both the reconstructed document and the bytes actually fetched for its
 /// content.
 pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<(Document, u64)> {
+    load_shared(src, opts, &mut TileShare::default())
+}
+
+/// Decoded tiles kept between loads, so documents that reference the same content (animation
+/// frames in one bundle) decode each tile once and share it copy-on-write.
+#[derive(Default)]
+pub struct TileShare(HashMap<SampleType, HashMap<Hash, Arc<Tile>>>);
+
+/// [`load_measured`] reusing and extending `share`. Tiles found in `share` are not fetched
+/// again and not counted against this load's byte budget.
+pub(crate) fn load_shared(src: &dyn ByteSource, opts: &LoadOptions, share: &mut TileShare) -> Result<(Document, u64)> {
     let m = read_manifest(src, opts)?;
     admit_canvas(m.document.size, opts)?;
     let mut fetch = LoadFetch { src, opts: *opts, total: 0, blobs: HashMap::new() };
@@ -467,10 +481,11 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
         id_map: HashMap::new(),
         contents_id_map: HashMap::new(),
         legacy_linked_contents: HashMap::new(),
-        tiles: HashMap::new(),
+        tiles: std::mem::take(&mut share.0),
     };
-    let document = loader.document(&m.document)?;
-    Ok((document, fetch.total))
+    let document = loader.document(&m.document);
+    share.0 = std::mem::take(&mut loader.tiles);
+    Ok((document?, fetch.total))
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +606,18 @@ pub const DEFAULT_REVERIFY_BUDGET: u64 = 16 * 1024 * 1024;
 /// the cached objects, oldest-checked first, up to [`DEFAULT_REVERIFY_BUDGET`] bytes (see
 /// [`Self::set_reverify_budget`]). Over enough saves every object is read again, and a damaged
 /// one is rewritten.
+/// Compressed objects a writer may take instead of compressing, by bundle path.
+pub type Reuse<'r> = &'r (dyn Fn(&str) -> Option<Vec<u8>> + Sync);
+
+/// One document's manifest and the compressed objects it references, for callers that
+/// assemble several documents into one bundle.
+pub struct BundleParts {
+    pub manifest: Vec<u8>,
+    /// `(bundle path, compressed bytes)`, sorted by path.
+    pub objects: Vec<(String, Arc<Vec<u8>>)>,
+    pub stats: SaveStats,
+}
+
 pub struct PcraftWriter {
     hash_cache: TileHashCache,
     blob_hash_cache: BlobHashCache,
@@ -1119,7 +1146,7 @@ impl PcraftWriter {
         let mut model = Manifest::new(format!("photocraft-format {}", env!("CARGO_PKG_VERSION")), document);
         model.thumbnail = opts.thumbnail.as_ref().map(|_| THUMB.to_owned());
         model.composite = opts.composite.as_ref().map(|_| COMPOSITE.to_owned());
-        let full_composite = opts.full_composite.is_some();
+        let full_composite = opts.has_full_composite();
         let manifest = manifest_json(&model, full_composite)?;
         let stats = SaveStats { tiles_total: c.tiles.len(), blobs_total: c.blobs.len(), manifest_bytes: manifest.len(), ..Default::default() };
         let invalid = |h: &str| FormatError::corrupt(format!("invalid object hash `{h}`"));
@@ -1136,20 +1163,106 @@ impl PcraftWriter {
 
     /// Save as a ZIP bundle in memory.
     pub fn save_zip(&mut self, doc: &Document, opts: &SaveOptions) -> Result<(Vec<u8>, SaveStats)> {
-        self.save_zip_within(doc, opts, ZIP_LIMIT)
+        self.save_zip_within(doc, opts, ZIP_LIMIT, None)
+    }
+
+    /// [`Self::save_zip`] taking objects that `reuse` still holds (a previous save of the same
+    /// bundle) instead of compressing them again. Each reused object is decoded and checked
+    /// against the content it must hold; one that fails is compressed afresh.
+    pub fn save_zip_reusing(&mut self, doc: &Document, opts: &SaveOptions, reuse: Reuse<'_>) -> Result<(Vec<u8>, SaveStats)> {
+        self.save_zip_within(doc, opts, ZIP_LIMIT, Some(reuse))
+    }
+
+    /// The manifest of `doc` and its compressed objects, leaving out every path `skip` accepts
+    /// (objects the caller already stores). Nothing is compressed for a skipped object, so a
+    /// caller writing several documents into one bundle compresses each object once.
+    pub fn save_objects(&mut self, doc: &Document, skip: &dyn Fn(&str) -> bool, reuse: Option<Reuse<'_>>) -> Result<BundleParts> {
+        let generation = photocraft_raster::spill::read_error_generation();
+        let p = self.prepare(doc, &SaveOptions::default())?;
+        if let Some(reuse) = reuse {
+            self.adopt(&p, reuse, skip)?;
+        }
+        let todo: Vec<(&String, &Object)> = p.objects.iter().filter(|(path, _)| !skip(path) && !self.compressed.contains_key(*path)).collect();
+        let mut stats = p.stats;
+        stats.tiles_written = todo.iter().filter(|(_, o)| matches!(o, Object::Tile(..))).count();
+        stats.blobs_written = todo.len() - stats.tiles_written;
+        let mut objects: Vec<(String, Arc<Vec<u8>>)> = par_compress(&todo)?.into_iter().map(|(path, data)| (path.clone(), data)).collect();
+        for (path, obj) in &p.objects {
+            if !skip(path)
+                && let Some(data) = self.compressed.get(path)
+            {
+                if matches!(obj, Object::Tile(..)) {
+                    stats.tiles_reused += 1;
+                }
+                objects.push((path.clone(), data.clone()));
+            }
+        }
+        objects.sort_by(|a, b| a.0.cmp(&b.0));
+        scratch_ok(doc, generation)?;
+        Ok(BundleParts { manifest: p.manifest, objects, stats })
+    }
+
+    /// Takes verified objects from `reuse` into the compressed cache. Objects are decoded and
+    /// hashed on all cores; reading them from `reuse` stays on this thread.
+    fn adopt(&mut self, p: &Prepared, reuse: Reuse<'_>, skip: &dyn Fn(&str) -> bool) -> Result<()> {
+        let candidates: Vec<(&String, &Object, Vec<u8>)> = p
+            .objects
+            .iter()
+            .filter(|(path, _)| !skip(path) && !self.compressed.contains_key(*path))
+            .filter_map(|(path, obj)| reuse(path).map(|data| (path, obj, data)))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let threads = if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 32) };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let check = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((path, obj, data)) = candidates.get(i) else { break };
+                if content_matches(&obj.content(), data, path) {
+                    out.push(i);
+                }
+            }
+            out
+        };
+        let verified: Vec<usize> = if threads < 2 || candidates.len() < 2 {
+            check()
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..threads.min(candidates.len())).map(|_| sc.spawn(&check)).collect();
+                let joined: Vec<_> = hs.into_iter().map(|h| h.join()).collect();
+                let mut out = Vec::new();
+                for r in joined {
+                    out.extend(r.map_err(|_| FormatError::Io(std::io::Error::other("verification worker panicked")))?);
+                }
+                Ok::<_, FormatError>(out)
+            })?
+        };
+        let mut candidates: Vec<Option<(&String, &Object, Vec<u8>)>> = candidates.into_iter().map(Some).collect();
+        for i in verified {
+            if let Some((path, _, data)) = candidates[i].take() {
+                self.compressed.insert(path.clone(), Arc::new(data));
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::save_zip`] with `limit` (bytes, entries) in place of [`ZIP_LIMIT`]: an archive that
     /// the full-size composite would take past either is saved without that composite.
-    fn save_zip_within(&mut self, doc: &Document, opts: &SaveOptions, limit: (u64, usize)) -> Result<(Vec<u8>, SaveStats)> {
+    fn save_zip_within(&mut self, doc: &Document, opts: &SaveOptions, limit: (u64, usize), reuse: Option<Reuse<'_>>) -> Result<(Vec<u8>, SaveStats)> {
         let generation = photocraft_raster::spill::read_error_generation();
         // Another thread encodes the previews while the document is collected and its new
         // objects are compressed on all cores (zstd dominates a full save).
         let (previews, prepared) = beside(
-            opts.thumbnail.is_some() || opts.composite.is_some() || opts.full_composite.is_some(),
+            opts.thumbnail.is_some() || opts.composite.is_some() || opts.has_full_composite(),
             || previews(opts),
             || -> Result<_> {
                 let p = self.prepare(doc, opts)?;
+                if let Some(reuse) = reuse {
+                    self.adopt(&p, reuse, &|_| false)?;
+                }
                 let todo: Vec<(&String, &Object)> = p.objects.iter().filter(|(path, _)| !self.compressed.contains_key(*path)).collect();
                 let fresh: HashMap<String, Arc<Vec<u8>>> = par_compress(&todo)?.into_iter().map(|(path, data)| (path.clone(), data)).collect();
                 Ok((p, fresh))
@@ -1600,10 +1713,10 @@ fn zip_save_leaves_the_full_composite_out_past_the_zip_limit() {
     // limit compares.
     let bytes = whole.len() as u64;
     let count = ZipReader::new(&whole).unwrap().entries.len();
-    let (fits, _) = PcraftWriter::new().save_zip_within(&doc, &opts, (bytes, count)).unwrap();
+    let (fits, _) = PcraftWriter::new().save_zip_within(&doc, &opts, (bytes, count), None).unwrap();
     assert_eq!(fits, whole, "an archive at the limit keeps the composite");
     for limit in [(bytes - 1, count), (bytes, count - 1)] {
-        let (saved, stats) = PcraftWriter::new().save_zip_within(&doc, &opts, limit).unwrap();
+        let (saved, stats) = PcraftWriter::new().save_zip_within(&doc, &opts, limit, None).unwrap();
         let zip = ZipReader::new(&saved).unwrap();
         let names: Vec<&str> = zip.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(!names.contains(&FULL_COMPOSITE), "{limit:?}: {names:?}");

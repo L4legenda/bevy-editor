@@ -51,7 +51,7 @@ pub use convert::MAX_GROUP_DEPTH;
 pub use manifest::{FORMAT_VERSION, Manifest};
 pub use noreplace::{PublishNewError, rename_noreplace, write_noreplace};
 pub use read::{read_file, read_file_limited};
-pub use store::{ByteSource, DEFAULT_REVERIFY_BUDGET, PcraftWriter, SaveStats, read_entry};
+pub use store::{BundleParts, ByteSource, DEFAULT_REVERIFY_BUDGET, PcraftWriter, Reuse, SaveStats, TileShare, read_entry};
 
 /// File extension of the native format.
 pub use craft_pcraft_format::EXTENSION;
@@ -108,6 +108,17 @@ pub struct SaveOptions {
     pub full_composite: Option<Rgba8Image>,
     /// The ICC profile of `full_composite`'s pixels, embedded in its PNG.
     pub full_composite_icc: Option<Vec<u8>>,
+    /// The full-size composite already encoded as PNG, stored as is in place of encoding
+    /// `full_composite` (a caller that knows the pixels did not change since a save it can read
+    /// back). Takes precedence over `full_composite`.
+    pub full_composite_png: Option<Vec<u8>>,
+}
+
+impl SaveOptions {
+    /// Whether the save embeds a full-size composite, encoded here or given as PNG.
+    pub fn has_full_composite(&self) -> bool {
+        self.full_composite.is_some() || self.full_composite_png.is_some()
+    }
 }
 
 /// Limits applied while loading untrusted bundles.
@@ -240,6 +251,12 @@ pub fn load_path(path: &Path) -> Result<Document> {
 /// fixture — the same migration and limits as the path loads.
 pub fn load_bytes_source(src: &dyn ByteSource, opts: &LoadOptions) -> Result<Document> {
     store::load(src, opts)
+}
+
+/// [`load_bytes_source`] sharing decoded tiles with earlier loads through `share`: documents
+/// stored in one bundle (animation frames) then hold one copy-on-write copy of each tile.
+pub fn load_bytes_source_shared(src: &dyn ByteSource, opts: &LoadOptions, share: &mut TileShare) -> Result<Document> {
+    store::load_shared(src, opts, share).map(|(doc, _)| doc)
 }
 
 pub fn load_path_with(path: &Path, opts: &LoadOptions) -> Result<Document> {
