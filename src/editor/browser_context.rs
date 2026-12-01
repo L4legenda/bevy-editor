@@ -21,7 +21,8 @@ mod scene_creation;
 use crate::editor::{
     browser_files,
     model_import_mesh::AutoUnwrap,
-    model_primitives::{Parameters, Primitive},
+    model_primitives::{CapFill, Parameters, Primitive},
+    model_document::Mode as ModelMode,
     thumbnails::Thumbnails,
 };
 use super::model_viewer::editing::uv::UvState;
@@ -52,17 +53,18 @@ enum Phase {
     Rename,
     Report,
     Primitive(Primitive),
+    ModelPrimitive(Primitive, usize, bool),
 }
 
 impl Phase {
     fn dialog(self) -> bool {
         matches!(
             self,
-            Self::Folder | Self::Image | Self::Scene | Self::Rename | Self::Primitive(_) | Self::Report
+            Self::Folder | Self::Image | Self::Scene | Self::Rename | Self::Primitive(_) | Self::ModelPrimitive(..) | Self::Report
         )
     }
     fn primitive(self) -> Option<Primitive> {
-        if let Self::Primitive(kind) = self {
+        if let Self::Primitive(kind) | Self::ModelPrimitive(kind, ..) = self {
             Some(kind)
         } else {
             None
@@ -267,6 +269,7 @@ enum StartupRecovery {
 pub(in crate::editor) struct BrowserContext {
     startup_recovery: StartupRecovery,
     phase: Phase,
+    cap_fill: CapFill,
     parent: PathBuf,
     anchor: Vec2,
     error: String,
@@ -356,6 +359,7 @@ pub(in crate::editor) struct ContextUi {
     report_text: Entity,
     report_close: Entity,
     dialog_title: Entity,
+    name_group: Entity,
     name_label: Entity,
     extension: Entity,
     size: image_creation::SizeUi,
@@ -836,6 +840,7 @@ pub(super) fn setup(commands: &mut Commands, root: Entity, font_handle: &Handle<
         report_text,
         report_close,
         dialog_title,
+        name_group,
         name_label,
         extension,
         size,
@@ -1014,7 +1019,15 @@ pub(in crate::editor) fn input(
         && !motion.resizing
         && !editor.sidebar.resizing()
         && !drag.active();
-    if !allowed && context.phase != Phase::Report {
+    let keep_popup = match context.phase {
+        Phase::ModelPrimitive(_, index, _) => {
+            editor.viewing_model == Some(index) && editor.viewing_image.is_none()
+                && editor.pending.is_none() && !editor.hdri_library_open
+        }
+        Phase::Report => true,
+        _ => allowed,
+    };
+    if !keep_popup {
         context.phase = Phase::Closed;
         context.hovered.clear();
     }
@@ -1165,7 +1178,7 @@ pub(super) fn shortcuts(
             Some(Phase::Rename) => {
                 actions.write(Action::BrowserConfirmRename);
             }
-            Some(Phase::Primitive(_)) => {
+            Some(Phase::Primitive(_) | Phase::ModelPrimitive(..)) => {
                 actions.write(Action::BrowserConfirmPrimitive);
             }
             _ => {}
@@ -1186,8 +1199,8 @@ pub(in crate::editor) fn update(
     mut inputs: Query<&mut EditableText>,
     mut last_name: Local<String>,
     redirects: Option<Res<crate::asset_paths::AssetRedirects>>,
-    (model_edit, image_viewer, prefs): (
-        Res<ModelEditingState>,
+    (mut model_edit, image_viewer, prefs): (
+        ResMut<ModelEditingState>,
         Option<Res<ImageViewer>>,
         Res<UvState>,
     ),
@@ -1436,6 +1449,7 @@ pub(in crate::editor) fn update(
                     context.previous_focus = focus.get();
                 }
                 context.phase = Phase::Primitive(primitive);
+                context.cap_fill = CapFill::default();
                 context.error.clear();
                 let name =
                     primitive_creation::suggested_name(&editor.root, &context.parent, primitive);
@@ -1460,6 +1474,60 @@ pub(in crate::editor) fn update(
                 });
                 context.phase = Phase::Closed;
             }
+            Action::ModelView(ModelViewAction::Edit(model_viewer::editing::EditAction::PrimitiveDialog(kind)))
+                if context.phase == Phase::Closed
+                    && editor.pending.is_none()
+                    && editor.viewing_image.is_none()
+                    && !editor.hdri_library_open
+                    && model_edit.add_menu
+                    && matches!(model_edit.mode(editor.viewing_model), ModelMode::Object | ModelMode::Edit)
+                    && model_edit.available(model_viewer::editing::EditAction::PrimitiveDialog(kind), editor.viewing_model)
+                    && let Some(index) = editor.viewing_model =>
+            {
+                model_edit.add_menu = false;
+                context.phase = Phase::ModelPrimitive(kind, index, model_edit.mode(Some(index)) == ModelMode::Edit);
+                context.previous_focus = focus.get();
+                context.cap_fill = CapFill::default();
+                context.error.clear();
+                interface.parameters.reset(kind, &mut inputs, &mut commands);
+                if let Ok(mut input) = inputs.get_mut(interface.name) {
+                    input.editor_mut().set_text(kind.label());
+                    input.queue_edit(TextEdit::SelectAll);
+                }
+            }
+            Action::BrowserPrimitiveCap(fill) if context.phase.primitive() == Some(Primitive::Cylinder) => {
+                context.cap_fill = fill;
+                context.error.clear();
+            }
+            Action::BrowserConfirmPrimitive
+                if let Phase::ModelPrimitive(kind, index, merge) = context.phase
+                    && editor.viewing_model == Some(index)
+                    && editor.viewing_image.is_none()
+                    && editor.pending.is_none()
+                    && model_edit.mode(Some(index)) == if merge { ModelMode::Edit } else { ModelMode::Object }
+                    && !editor.hdri_library_open =>
+            {
+                let name = inputs.get(interface.name)
+                    .map(|input| input.value().to_string())
+                    .unwrap_or_default();
+                let result = interface.parameters.read(kind, &inputs.as_readonly(), context.cap_fill)
+                    .and_then(|parameters| {
+                        let name = name.trim();
+                        if !merge && (name.is_empty() || name.len() > 256) {
+                            return Err("Имя пустое или слишком длинное.".into());
+                        }
+                        Ok((parameters, name.to_owned()))
+                    });
+                match result {
+                    Ok((parameters, name)) => {
+                        model_edit.pending_primitive = Some((index, kind, parameters, name));
+                        commands.write_message(Action::ModelView(ModelViewAction::Edit(model_viewer::editing::EditAction::InsertPrimitive)));
+                        context.phase = Phase::Closed;
+                        context.error.clear();
+                    }
+                    Err(error) => context.error = error,
+                }
+            }
             Action::BrowserConfirmPrimitive if allowed => {
                 let Some(kind) = context.phase.primitive() else {
                     continue;
@@ -1471,7 +1539,7 @@ pub(in crate::editor) fn update(
                 let result = primitive_creation::stem(&name).and_then(|name| {
                     interface
                         .parameters
-                        .read(kind, &inputs.as_readonly())
+                        .read(kind, &inputs.as_readonly(), context.cap_fill)
                         .map(|parameters| (name, parameters))
                 });
                 match result {
@@ -1860,6 +1928,7 @@ pub(in crate::editor) fn refresh(
     };
     interface.parameters.refresh(
         phase.primitive(),
+        context.cap_fill,
         &mut nodes,
         &mut labels,
         &inputs,
@@ -1898,6 +1967,7 @@ pub(in crate::editor) fn refresh(
                         .ends_with(extension.unwrap_or_default())
                 }),
         ),
+        (interface.name_group, !matches!(phase, Phase::ModelPrimitive(_, _, true))),
         (interface.error, !context.error.is_empty()),
     ] {
         if let Ok(mut node) = nodes.get_mut(entity) {
@@ -1949,7 +2019,7 @@ pub(in crate::editor) fn refresh(
             match phase {
                 Phase::Image => "Новое изображение".into(),
                 Phase::Scene => "Создать сцену".into(),
-                Phase::Primitive(kind) => format!("Новая фигура · {}", kind.label()),
+                Phase::Primitive(kind) | Phase::ModelPrimitive(kind, ..) => format!("Новая фигура · {}", kind.label()),
                 Phase::Rename => "Переименовать файл".into(),
                 _ => "Создать папку".into(),
             },
@@ -2092,6 +2162,8 @@ pub(in crate::editor) fn refresh(
                     }
                 } else if phase == Phase::Report {
                     interface.report_close
+                } else if let Phase::ModelPrimitive(kind, _, true) = phase {
+                    interface.parameters.input(kind.fields()[0])
                 } else {
                     interface.name
                 },

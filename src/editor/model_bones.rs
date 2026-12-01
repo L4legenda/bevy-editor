@@ -54,7 +54,8 @@ pub(super) fn remap(action: EditAction) -> Option<EditAction> {
         | A::CreateMaterial
         | A::AssignMaterial { .. }
         | A::AddMenu
-        | A::Add(_)
+        | A::PrimitiveDialog(_)
+        | A::InsertPrimitive
         | A::Hide
         | A::Reveal
         | A::RevertTransform(_)

@@ -183,6 +183,7 @@ enum Action {
     BrowserPrimitiveMenu,
     BrowserCreatePrimitive(model_primitives::Primitive),
     BrowserConfirmPrimitive,
+    BrowserPrimitiveCap(model_primitives::CapFill),
     BrowserCancelPopup,
     BrowserDeleteFile,
     BrowserOpenEntry,
@@ -436,6 +437,7 @@ impl Editor {
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu
                 | Action::BrowserCreatePrimitive(_)
+                | Action::BrowserPrimitiveCap(_)
                 | Action::BrowserConfirmPrimitive
                 | Action::ImageEdit(_)
                 | Action::BrowserCreateFolder
@@ -1843,6 +1845,7 @@ fn handle_actions(
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu
                 | Action::BrowserCreatePrimitive(_)
+                | Action::BrowserPrimitiveCap(_)
                 | Action::BrowserConfirmPrimitive
                 | Action::BrowserCreateFolder
                 | Action::BrowserCancelPopup

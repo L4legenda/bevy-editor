@@ -24,6 +24,8 @@ pub(in crate::editor) enum Field {
 }
 #[path = "model_bones_ui.rs"]
 mod bones_ui;
+#[path = "model_object_menu.rs"]
+pub(in crate::editor) mod object_menu;
 #[derive(Component)]
 pub(in crate::editor) struct Group(bool);
 struct Draft {
@@ -44,7 +46,7 @@ pub(in crate::editor) struct Ui {
     loop_cut_panel: Entity,
     menu: Entity,
     add: Entity,
-    stats: Entity,
+    add_controls: Entity,
     materials: Entity,
     material_stamp: Option<(usize, Vec<(usize, usize, bevy::asset::AssetId<StandardMaterial>)>)>,
     list: Option<Entity>,
@@ -322,6 +324,32 @@ pub(in crate::editor::ui::model_viewer) fn setup(
         ));
         icons::themed(&mut commands, button, glyph, 20.0);
     }
+    let add_controls = node(&mut commands, toolbar, Node {
+        flex_shrink: 0.0,
+        ..column(0.0)
+    });
+    let add_button = control(&mut commands, add_controls, &interface.font, "Добавить", EditAction::AddMenu);
+    icons::themed(&mut commands, add_button, icons::Glyph::ChevronDown, 12.0);
+    let add = surface(
+        &mut commands,
+        add_controls,
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(36),
+            width: px(250),
+            padding: UiRect::all(px(6)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(7)),
+            ..column(4.0)
+        },
+        PANEL,
+    );
+    commands.entity(add).insert(GlobalZIndex(65));
+    for kind in Primitive::ALL {
+        control(&mut commands, add, &interface.font, kind.label(), EditAction::PrimitiveDialog(kind));
+    }
     let bevel_panel = node(
         &mut commands,
         interface.inspector,
@@ -476,66 +504,6 @@ pub(in crate::editor::ui::model_viewer) fn setup(
                 name,
             );
         }
-    }
-    let file = inspector::section(
-        &mut commands,
-        panel,
-        font,
-        "Документ",
-        "file save undo redo",
-        true,
-    )
-    .body;
-    let stats = text(&mut commands, file, font, "", 12.0, MUTED);
-    commands.entity(stats).insert(TextLayout::default());
-    inspector::searchable(
-        &mut commands,
-        stats,
-        "геометрия вершин граней статистика stats",
-    );
-    let commands_row = node(
-        &mut commands,
-        file,
-        Node {
-            flex_wrap: FlexWrap::Wrap,
-            row_gap: px(3),
-            ..row(3.0)
-        },
-    );
-    inspector::searchable(
-        &mut commands,
-        commands_row,
-        "сохранить отмена повтор добавить save undo redo add",
-    );
-    for (label, a) in [
-        ("Сохранить", EditAction::Save),
-        ("Отмена", EditAction::Undo),
-        ("Повтор", EditAction::Redo),
-        ("Добавить…", EditAction::AddMenu),
-    ] {
-        control(&mut commands, commands_row, font, label, a);
-    }
-    let add = surface(
-        &mut commands,
-        file,
-        Node {
-            display: Display::None,
-            padding: UiRect::all(px(5)),
-            ..column(3.0)
-        },
-        WELL,
-    );
-    let primitives = node(&mut commands, add, column(3.0));
-    inspector::searchable(
-        &mut commands,
-        primitives,
-        "добавить куб сфера плоскость цилиндр cube sphere plane cylinder",
-    );
-    for (i, label) in ["Куб", "Сфера", "Плоскость", "Цилиндр"]
-        .into_iter()
-        .enumerate()
-    {
-        control(&mut commands, primitives, font, label, EditAction::Add(i));
     }
     let sides = inspector::section(
         &mut commands,
@@ -874,7 +842,7 @@ pub(in crate::editor::ui::model_viewer) fn setup(
         loop_cut_panel,
         menu,
         add,
-        stats,
+        add_controls,
         materials,
         material_stamp: None,
         list: None,
@@ -1154,6 +1122,7 @@ pub(in crate::editor) fn refresh(
         (ui.loop_cut_panel, showing && loop_cutting),
         (ui.toolbar, showing),
         (ui.menu, showing && state.menu),
+        (ui.add_controls, showing && doc.is_some_and(|doc| matches!(doc.mode, Mode::Object | Mode::Edit))),
         (ui.add, showing && state.add_menu),
     ] {
         if let Ok(mut node) = nodes.get_mut(entity) {
@@ -1216,32 +1185,6 @@ pub(in crate::editor) fn refresh(
         }
     }
 
-    if let Ok((mut text, _)) = labels.get_mut(ui.stats) {
-        text.0 = if let Some(doc) = doc {
-            let vertices: usize = doc.objects.iter().map(|o| o.geometry.positions.len()).sum();
-            let faces: usize = doc.objects.iter().map(|o| o.geometry.faces.len()).sum();
-            let chosen = state.selection_label(index).unwrap_or_default();
-            format!(
-                "Объекты {} · Вершины {vertices} · Грани {faces}{}{}",
-                doc.objects.len(),
-                if editing {
-                    format!("\n{chosen}")
-                } else {
-                    String::new()
-                },
-                if doc.dirty() {
-                    " · изменено"
-                } else {
-                    ""
-                }
-            )
-        } else {
-            index
-                .and_then(|i| state.errors.get(&i))
-                .cloned()
-                .unwrap_or("Загрузка…".into())
-        };
-    }
     if let Some(doc) = doc {
         for (entity, field, mut text, mut border) in &mut inputs {
             let draft = ui.draft.as_ref().is_some_and(|d| d.entity == entity);
@@ -1346,13 +1289,14 @@ pub(in crate::editor) fn refresh(
             );
             for object in &doc.objects {
                 let label = format!("{}{}", if object.hidden { "◌ " } else { "" }, object.name);
-                control(
+                let item = control(
                     &mut commands,
                     list,
                     &interface.font,
                     &label,
                     EditAction::SelectObject(object.id),
                 );
+                commands.entity(item).observe(object_menu::open);
             }
             ui.list = Some(list);
         }

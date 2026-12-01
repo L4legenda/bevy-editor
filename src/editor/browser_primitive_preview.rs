@@ -2,7 +2,7 @@
 #[path = "browser_primitive_animation.rs"]
 mod animation;
 
-use super::{ContextUi, Geometry, hit};
+use super::{BrowserContext, ContextUi, Geometry, hit};
 use crate::editor::{
     model_primitives::{Parameters, Primitive},
     viewport_grid,
@@ -156,6 +156,7 @@ fn spawn(
 fn update(
     mut commands: Commands,
     ui: Res<ContextUi>,
+    context: Res<BrowserContext>,
     mut preview: ResMut<Preview>,
     (mut meshes, mut materials, mut grids, mut images): (
         ResMut<Assets<Mesh>>,
@@ -194,7 +195,7 @@ fn update(
         preview.zoom = 1.0;
         preview.drag = None;
     }
-    let requested = ui.parameters.read(kind, &inputs);
+    let requested = ui.parameters.read(kind, &inputs, context.cap_fill);
     let valid = requested.is_ok();
     if let Ok(parameters) = requested {
         if let Some(transition) = &mut preview.transition

@@ -58,7 +58,6 @@ pub(in crate::editor) enum ToolMenu {
 /// One-step edits of a rigged reference model's pose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::editor) enum PoseEdit {
-    ResetAll,
     ResetJoint,
     /// Swap the left and right sides of the whole pose.
     Mirror,
@@ -75,7 +74,6 @@ pub(in crate::editor) enum EditAction {
     Tool(PhotoTool),
     ModelTool(Tool),
     ModelPose,
-    ModelPoseReset,
     ModelPoseEdit(PoseEdit),
     ModelPanel,
     EraserMode(EraserMode),
@@ -542,7 +540,7 @@ impl State {
             EditAction::ModelTool(_) | EditAction::ModelPanel => {
                 self.editing(id) && self.model_reference(id).is_some()
             }
-            EditAction::ModelPose | EditAction::ModelPoseReset | EditAction::ModelPoseEdit(_) => {
+            EditAction::ModelPose | EditAction::ModelPoseEdit(_) => {
                 self.editing(id)
                     && self.model_has_rig
                     && self.model_reference(id).is_some()
@@ -1091,9 +1089,6 @@ pub(super) fn update(
                 state.selection.transform = None;
                 state.selection.draft = None;
                 viewer.gesture = None;
-            }
-            EditAction::ModelPoseReset if state.available(action, Some(id)) => {
-                state.model_pose_command = Some(PoseEdit::ResetAll);
             }
             EditAction::ModelPoseEdit(edit) if state.available(action, Some(id)) => {
                 state.model_pose_command = Some(edit);

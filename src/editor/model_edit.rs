@@ -1,6 +1,7 @@
 //! Model documents, kept alive across tabs and isolated from scene instances.
 use super::*;
 use crate::editor::{
+    model_primitives::{Parameters, Primitive},
     model_document::{
         self as document, Document, MaterialSlot, Mode, Object, Operation, Pivot, Snapshot,
     },
@@ -93,7 +94,8 @@ pub(in crate::editor) enum EditAction {
     Proportional,
     Connected,
     AddMenu,
-    Add(usize),
+    PrimitiveDialog(Primitive),
+    InsertPrimitive,
     Hide,
     Reveal,
     Focus,
@@ -189,6 +191,7 @@ pub(in crate::editor) struct State {
     pub influence: f32,
     pub menu: bool,
     pub add_menu: bool,
+    pub pending_primitive: Option<(usize, Primitive, Parameters, String)>,
     pub box_start: Option<Vec2>,
     pub box_auto: bool,
     pub box_armed: bool,
@@ -230,6 +233,7 @@ impl Default for State {
             influence: 1.0,
             menu: false,
             add_menu: false,
+            pending_primitive: None,
             box_start: None,
             box_auto: false,
             box_armed: false,
@@ -1488,31 +1492,24 @@ pub(super) fn process_actions(
                             doc.revision += 1;
                             doc.ui_revision += 1;
                         }
-                        EditAction::Add(primitive) => {
-                            let mesh = match primitive {
-                                0 => Mesh::from(Cuboid::from_size(Vec3::ONE)),
-                                1 => Mesh::from(Sphere::new(0.5)),
-                                2 => Mesh::from(Plane3d::default().mesh().size(1.0, 1.0)),
-                                _ => Mesh::from(Cylinder::new(0.5, 1.0)),
+                        EditAction::InsertPrimitive => {
+                            let Some((_, kind, parameters, name)) = state.pending_primitive.take()
+                                .filter(|(model, ..)| *model == index)
+                            else {
+                                return Ok(());
                             };
-                            let mut geometry = Geometry::default();
-                            document::from_mesh(&mesh, &mut geometry, 0)?;
+                            let geometry = kind.geometry(&parameters)?;
                             let before = doc.snapshot();
-                            let size = (viewer.radius * 0.6).clamp(0.01, 1000.0);
-                            for p in &mut geometry.positions {
-                                *p *= size;
-                            }
                             let id = doc.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
                             let materials = doc.active().map_or(Vec::new(), |o| {
                                 o.materials.first().cloned().into_iter().collect()
                             });
-                            let name =
-                                ["Куб", "Сфера", "Плоскость", "Цилиндр"][primitive.min(3)].into();
                             if doc.mode == Mode::Edit {
                                 let o = doc.active_mut().ok_or("Нет активного объекта")?;
                                 let offset = o.geometry.positions.len();
                                 let m = o.transform.to_matrix().inverse()
                                     * Mat4::from_translation(viewer.center);
+                                let normal_matrix = Mat3::from_mat4(m).inverse().transpose();
                                 o.geometry.positions.extend(
                                     geometry
                                         .positions
@@ -1525,9 +1522,17 @@ pub(super) fn process_actions(
                                     .extend(geometry.faces.into_iter().map(|mut f| {
                                         for c in &mut f.corners {
                                             c.vertex += offset;
+                                            c.source_normal = c.source_normal.map(|normal| {
+                                                (normal_matrix * normal).normalize_or_zero()
+                                            });
                                         }
                                         f
                                     }));
+                                o.geometry.loose_edges.extend(
+                                    geometry.loose_edges.into_iter()
+                                        .map(|edge| Edge::new(edge.0 + offset, edge.1 + offset)),
+                                );
+                                doc.selection.clear();
                                 doc.selection.kind = Element::Face;
                                 doc.selection.faces =
                                     (first..doc.active().unwrap().geometry.faces.len()).collect();

@@ -557,7 +557,14 @@ pub(in crate::editor) fn input(
     canvas: Query<(&ComputedNode, &UiGlobalTransform), With<Canvas>>,
     buttons: Query<(&ComputedNode, &UiGlobalTransform), With<Control>>,
     orientation: Option<Res<super::super::navigation_gizmo::State>>,
+    object_menus: Query<(), With<super::controls::object_menu::ObjectMenu>>,
 ) {
+    if !object_menus.is_empty() {
+        state.hover = None;
+        state.box_start = None;
+        text.clear();
+        return;
+    }
     let Some(index) = editor.viewing_model.filter(|_| {
         editor.pending.is_none()
             && editor.viewing_image.is_none()

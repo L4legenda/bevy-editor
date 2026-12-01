@@ -205,7 +205,6 @@ impl Manager {
         }
         let child = command.spawn()?;
         self.launch = Some(Launch { file, child, reply });
-        self.status = "Открытие проекта…".into();
         self.revision += 1;
         Ok(())
     }

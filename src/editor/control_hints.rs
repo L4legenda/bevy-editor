@@ -226,9 +226,7 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
             super::ImageEditAction::SizeMenu => "Библиотека кистей или параметры карандаша и ластика. Колесо или Shift + движение мыши меняют размер.".into(),
             super::ImageEditAction::Redo => "Ctrl+Shift+Z / Ctrl+Y · Повторить изменение изображения.".into(),
             super::ImageEditAction::ModelPose => "Тяните квадраты: кисти и стопы сгибают конечности, таз двигает тело, грудь и голова гнут спину и шею. Для вращения выберите сустав и потяните кольцо. Esc отменяет жест.".into(),
-            super::ImageEditAction::ModelPoseReset => "Вернуть все суставы к исходной позе.".into(),
             super::ImageEditAction::ModelPoseEdit(edit) => match edit {
-                super::image_viewer::edit::PoseEdit::ResetAll => "Вернуть все суставы к исходной позе.".into(),
                 super::image_viewer::edit::PoseEdit::ResetJoint => "Del · Вернуть выбранный сустав к исходному повороту.".into(),
                 super::image_viewer::edit::PoseEdit::Mirror => "M · Отразить позу: левая и правая стороны меняются местами.".into(),
                 super::image_viewer::edit::PoseEdit::CopySide => "Shift+M · Скопировать позу выбранной руки или ноги на другую сторону.".into(),

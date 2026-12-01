@@ -64,3 +64,18 @@ pub(super) fn report_error(error: &str, console: bool) {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
     }
 }
+
+/// Give the manager and its editor windows the same Windows taskbar identity.
+pub(super) fn set_taskbar_identity() {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    }
+
+    let id: Vec<u16> = "L4legenda.BevyEditor".encode_utf16().chain([0]).collect();
+    // SAFETY: The ID is NUL-terminated and lives until the shell call returns.
+    let result = unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    if result < 0 {
+        eprintln!("Could not set Windows taskbar identity: {result:#x}");
+    }
+}

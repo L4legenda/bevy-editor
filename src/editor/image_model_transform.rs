@@ -1019,7 +1019,6 @@ pub(super) fn pointer(
         let selected = viewer.bone_selection.as_ref().map(|s| s.joint.as_str());
         let rig = references.live.rig();
         let next = match command {
-            PoseEdit::ResetAll => Some(Rotations::new()),
             PoseEdit::ResetJoint => selected.map(|key| {
                 let mut pose = current.clone();
                 pose.remove(key);

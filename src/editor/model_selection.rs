@@ -413,6 +413,7 @@ pub(in crate::editor) fn sync(
 }
 
 impl State {
+    #[cfg(test)]
     pub(in crate::editor) fn selection_label(&self, index: Option<usize>) -> Option<String> {
         let doc = self.documents.get(&index?)?;
         if doc.mode == Mode::Paint {

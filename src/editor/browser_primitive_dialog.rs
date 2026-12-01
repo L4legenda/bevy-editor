@@ -1,6 +1,6 @@
 //! Shape-specific fields in the file browser's creation dialog.
 use super::*;
-use crate::editor::model_primitives::{Parameter, Parameters, Primitive};
+use crate::editor::model_primitives::{CapFill, Parameter, Parameters, Primitive};
 
 struct Field {
     kind: Parameter,
@@ -15,6 +15,8 @@ pub(super) struct ParametersUi {
     pub image: Entity,
     pub status: Entity,
     fields: Vec<Field>,
+    caps: Entity,
+    cap_labels: Vec<(CapFill, Entity, &'static str)>,
 }
 
 pub(super) fn setup(
@@ -163,6 +165,14 @@ pub(super) fn setup(
             }
         })
         .collect();
+    let caps = node(commands, parameter_group, column(4.0));
+    text(commands, caps, handle, "Крышки", 12.0, MUTED);
+    let cap_labels = CapFill::OPTIONS.into_iter().map(|(fill, label)| {
+        let item = button(commands, caps, handle, "", Action::BrowserPrimitiveCap(fill), Look::Regular);
+        commands.entity(item).insert(AccessibleLabel(label.into()));
+        let caption = text(commands, item, handle, label, 13.0, TEXT);
+        (fill, caption, label)
+    }).collect();
     let hint = text(
         commands,
         parameter_group,
@@ -178,6 +188,8 @@ pub(super) fn setup(
         image,
         status,
         fields,
+        caps,
+        cap_labels,
     }
 }
 
@@ -230,8 +242,9 @@ impl ParametersUi {
         &self,
         kind: Primitive,
         inputs: &Query<&EditableText>,
+        cap_fill: CapFill,
     ) -> Result<Parameters, String> {
-        let mut parameters = kind.defaults();
+        let mut parameters = Parameters { cap_fill, ..kind.defaults() };
         for &field in kind.fields() {
             let raw = inputs
                 .get(self.input(field))
@@ -262,11 +275,21 @@ impl ParametersUi {
     pub fn refresh(
         &self,
         kind: Option<Primitive>,
+        cap_fill: CapFill,
         nodes: &mut Query<&mut Node>,
         labels: &mut Query<&mut Text>,
         inputs: &Query<&EditableText>,
         numbers: &mut Query<&mut Number>,
     ) {
+        if let Ok(mut node) = nodes.get_mut(self.caps) {
+            node.display = if kind == Some(Primitive::Cylinder) { Display::Flex } else { Display::None };
+        }
+        for &(fill, entity, caption) in &self.cap_labels {
+            if let Ok(mut text) = labels.get_mut(entity) {
+                let marker = if fill == cap_fill { "●" } else { "○" };
+                text.set_if_neq(Text(format!("{marker}  {caption}")));
+            }
+        }
         for field in &self.fields {
             let visible = kind.is_some_and(|kind| kind.fields().contains(&field.kind));
             if let Ok(mut node) = nodes.get_mut(field.group) {

@@ -947,6 +947,7 @@ fn object_outline_entry(
         draggable,
     );
     commands.entity(item).observe(scene_objects::pointer_menu);
+    open_scene_model_button(commands, container, editor, target);
     let eye = control(
         commands,
         container,
@@ -980,6 +981,32 @@ fn object_outline_entry(
         16.0,
         if hidden { MUTED } else { TEXT },
     );
+}
+
+fn open_scene_model_button(
+    commands: &mut Commands,
+    parent: Entity,
+    editor: &Editor,
+    target: Selection,
+) {
+    let Selection::Model(id) = target else {
+        return;
+    };
+    let Some(index) = editor.model(id).and_then(|model| {
+        editor.project.catalog.iter().position(|item| item.asset == model.asset)
+    }) else {
+        return;
+    };
+    let label = "Открыть 3D-модель во вкладке";
+    let button = icons::button(
+        commands,
+        parent,
+        icons::Glyph::OpenInTab,
+        label,
+        Action::ViewModel(index),
+        Look::Regular,
+    );
+    control_hints::attach(commands, button, label);
 }
 
 fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
@@ -1047,6 +1074,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
                 | Action::BrowserDialogueMenu
                 | Action::BrowserPrimitiveMenu
                 | Action::BrowserCreatePrimitive(_)
+                | Action::BrowserPrimitiveCap(_)
                 | Action::BrowserConfirmPrimitive
                 | Action::BrowserCreateFolder
                 | Action::BrowserCancelPopup
@@ -1093,6 +1121,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
         | Action::BrowserCreateImage
         | Action::BrowserCreateScene
         | Action::BrowserConfirmPrimitive
+        | Action::BrowserPrimitiveCap(_)
         | Action::BrowserCancelPopup => false,
         Action::BrowserNewFolder
         | Action::BrowserNewImage
@@ -1367,13 +1396,14 @@ pub(super) fn shortcuts(
         Query<&Window, With<PrimaryWindow>>,
     ),
     sliders: Query<(), With<bevy::ui_widgets::Slider>>,
-    (pointer, scrub, tree_drag): (
+    (pointer, scrub, tree_drag, model_object_menus): (
         Option<Res<viewport::PointerState>>,
         Option<Res<NumberScrub>>,
         Option<Res<scene_tree_drag::TreeDrag>>,
+        Query<(), With<model_viewer::editing::controls::object_menu::ObjectMenu>>,
     ),
 ) {
-    if editor.scene_object_popup {
+    if editor.scene_object_popup || !model_object_menus.is_empty() {
         return;
     }
     if layer_drag.as_ref().is_some_and(|drag| drag.capturing())

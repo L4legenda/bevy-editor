@@ -2620,7 +2620,9 @@ fn gpu_reference_pose_survives_undo_and_save() {
         .unwrap();
     assert_eq!(ModelReference::from_xmp(packet).unwrap().joints, posed);
     app.world_mut()
-        .write_message(Action::ImageEdit(edit::EditAction::ModelPoseReset));
+        .write_message(Action::ImageEdit(edit::EditAction::ModelPoseEdit(
+            edit::PoseEdit::ResetJoint,
+        )));
     wait_for_pose(&mut app, &|world| {
         world
             .resource::<ImageViewer>()

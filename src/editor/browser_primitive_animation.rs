@@ -38,7 +38,7 @@ impl Transition {
         }
         let t = self.elapsed / DURATION;
         let eased = t * t * (3.0 - 2.0 * t);
-        let mut parameters = self.from;
+        let mut parameters = Parameters { cap_fill: self.target.cap_fill, ..self.from };
         for field in Parameter::ALL {
             let start = self.from.get(field);
             let value = start + (self.target.get(field) - start) * eased;

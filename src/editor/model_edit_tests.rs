@@ -608,7 +608,10 @@ fn gpu_model_window_workflow_saves_beveled_frame_with_glass_and_uv_seam() {
         ("Стекло", Vec3::new(0.0, 1.08, 0.0), Vec3::new(1.84, 1.84, 0.02)),
     ] {
         let pane = name == "Стекло";
-        send(&mut app, EditAction::Add(if pane { 2 } else { 0 }));
+        send(&mut app, EditAction::AddMenu);
+        send(&mut app, EditAction::PrimitiveDialog(if pane { Primitive::Plane } else { Primitive::Cube }));
+        app.world_mut().write_message(Action::BrowserConfirmPrimitive);
+        warm(&mut app, 3);
         edit_document(&mut app, |doc| {
             let object = doc.active_mut().unwrap();
             object.name = name.into();

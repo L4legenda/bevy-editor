@@ -32,6 +32,7 @@ pub(crate) enum Glyph {
     Restore,
     Folder,
     FolderOpen,
+    OpenInTab,
     File,
     CharacterFile,
     DialogueFile,
@@ -144,6 +145,9 @@ impl Glyph {
             Self::Restore => include_str!("../../assets/icons/lucide/copy.svg"),
             Self::Folder => include_str!("../../assets/icons/lucide/folder.svg"),
             Self::FolderOpen => include_str!("../../assets/icons/lucide/folder-open.svg"),
+            Self::OpenInTab => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7m-2-7h4v4m0-4-9 9"/></svg>"#
+            }
             Self::File => include_str!("../../assets/icons/lucide/file.svg"),
             Self::Image => include_str!("../../assets/icons/lucide/image.svg"),
             Self::Trash => include_str!("../../assets/icons/lucide/trash-2.svg"),

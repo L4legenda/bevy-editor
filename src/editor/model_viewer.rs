@@ -218,8 +218,10 @@ impl Plugin for ModelViewerPlugin {
             .add_systems(Startup, editing::input::setup_gizmos)
             .add_systems(
                 Update,
-                editing::controls::fields
+                (editing::controls::fields, editing::controls::object_menu::update)
+                    .chain()
                     .after(crate::editor::ui::scrub_numbers)
+                    .after(crate::editor::ui::shortcuts)
                     .before(actions)
                     .before(crate::editor::close_editor),
             )
@@ -765,6 +767,7 @@ fn navigate(
         MessageWriter<bevy::window::RequestRedraw>,
         Res<super::image_viewer::paint_input::PointerFrame>,
         Local<Option<(Entity, bool, f32, f32, f32)>>,
+        Query<(), With<editing::controls::object_menu::ObjectMenu>>,
     ),
     mut grids: Query<(&mut Transform, &mut Visibility), (With<ModelGrid>, Without<ViewCamera>)>,
 ) {
@@ -880,6 +883,7 @@ fn navigate(
             || pan.start.is_some_and(|point| runtime.4.covers(point, &window))
     });
     let blocked = typing
+        || !runtime.14.is_empty()
         || runtime.6.dragging()
         || editing.gesture.is_some()
         || editing.menu

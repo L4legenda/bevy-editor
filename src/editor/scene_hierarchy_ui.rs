@@ -212,6 +212,7 @@ pub(super) fn tree(commands: &mut Commands, parent: Entity, font: &Handle<Font>,
                 "Объект вложенной сцены. Изменения сохраняются как переопределения текущего экземпляра.",
             );
         }
+        open_scene_model_button(commands, row_node, editor, target);
         icons::button(
             commands,
             row_node,

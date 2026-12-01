@@ -63,6 +63,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [_, path, _] if managed.is_some() => Some(PathBuf::from(path)),
         _ => return Err("Usage: bevy-editor [--project] [project folder or file]".into()),
     };
+    #[cfg(target_os = "windows")]
+    windows_launcher::set_taskbar_identity();
     let mut app = if let Some(path) = path {
         let opened = create_app_from_path(&path);
         if let Some(dir) = &managed {

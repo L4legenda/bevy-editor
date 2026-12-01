@@ -1,5 +1,8 @@
 //! Standard mesh assets created from the file browser.
-use super::{model_document, model_mesh::Geometry};
+use super::{
+    model_document,
+    model_mesh::{Corner, Face, Geometry},
+};
 use bevy::{mesh::MeshBuilder, prelude::*};
 
 pub(crate) fn default_cube_material() -> serde_json::Value {
@@ -98,6 +101,23 @@ pub(super) struct Parameters {
     pub subdivisions: u32,
     pub major_radius: f32,
     pub minor_radius: f32,
+    pub cap_fill: CapFill,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CapFill {
+    #[default]
+    Ngon,
+    Fan,
+    Open,
+}
+
+impl CapFill {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::Ngon, "Многоугольник"),
+        (Self::Fan, "Треугольники от центра"),
+        (Self::Open, "Без крышек"),
+    ];
 }
 
 impl Parameters {
@@ -205,6 +225,7 @@ impl Primitive {
             subdivisions: 2,
             major_radius: 1.0,
             minor_radius: 0.25,
+            cap_fill: CapFill::Ngon,
         }
     }
 
@@ -220,10 +241,13 @@ impl Primitive {
                 .mesh()
                 .ico((1 << (p.subdivisions - 1)) - 1)
                 .map_err(|e| e.to_string())?,
-            Self::Cylinder => Cylinder::new(p.radius, p.size.y)
-                .mesh()
-                .resolution(p.segments)
-                .build(),
+            Self::Cylinder => {
+                let buffers = cylinder_geometry(p)
+                    .buffers()
+                    .remove(&0)
+                    .ok_or("Не удалось построить цилиндр")?;
+                model_document::render_mesh(buffers)
+            }
             Self::Cone if p.top_radius == 0.0 => Cone::new(p.radius, p.size.y)
                 .mesh()
                 .resolution(p.segments)
@@ -256,6 +280,12 @@ impl Primitive {
     }
 
     pub fn geometry(self, p: &Parameters) -> Result<Geometry, String> {
+        if self == Self::Cylinder {
+            p.validate(self)?;
+            let geometry = cylinder_geometry(p);
+            geometry.validate()?;
+            return Ok(geometry);
+        }
         let mesh = self.mesh(p)?;
         let mut geometry = Geometry::default();
         model_document::from_mesh(&mesh, &mut geometry, 0)?;
@@ -270,4 +300,77 @@ impl Primitive {
         geometry.validate()?;
         Ok(geometry)
     }
+}
+
+fn cylinder_geometry(p: &Parameters) -> Geometry {
+    let segments = p.segments as usize;
+    let half_height = p.size.y * 0.5;
+    let mut geometry = Geometry::default();
+    let radial: Vec<_> = (0..segments)
+        .map(|i| {
+            let angle = std::f32::consts::TAU * i as f32 / p.segments as f32;
+            let (sin, cos) = angle.sin_cos();
+            Vec3::new(cos, 0.0, sin)
+        })
+        .collect();
+    for y in [-half_height, half_height] {
+        geometry.positions.extend(
+            radial
+                .iter()
+                .map(|&direction| direction * p.radius + Vec3::Y * y),
+        );
+    }
+    let corner = |vertex, uv, normal| Corner {
+        uv,
+        source_normal: Some(normal),
+        ..Corner::new(vertex)
+    };
+    for i in 0..segments {
+        let next = (i + 1) % segments;
+        let u = i as f32 / p.segments as f32;
+        let next_u = (i + 1) as f32 / p.segments as f32;
+        geometry.faces.push(Face {
+            corners: vec![
+                corner(i, Vec2::new(u, 0.0), radial[i]),
+                corner(segments + i, Vec2::new(u, 1.0), radial[i]),
+                corner(segments + next, Vec2::new(next_u, 1.0), radial[next]),
+                corner(next, Vec2::new(next_u, 0.0), radial[next]),
+            ],
+            material: 0,
+            smooth: true,
+        });
+    }
+    if p.cap_fill != CapFill::Open {
+        for (offset, normal) in [(0, Vec3::NEG_Y), (segments, Vec3::Y)] {
+            let mut rim: Vec<_> = radial
+                .iter()
+                .enumerate()
+                .map(|(i, direction)| {
+                    let uv = Vec2::new(direction.x, -direction.z) * 0.5 + Vec2::splat(0.5);
+                    corner(offset + i, uv, normal)
+                })
+                .collect();
+            if offset != 0 {
+                rim.reverse();
+            }
+            if p.cap_fill == CapFill::Ngon {
+                geometry.faces.push(Face {
+                    corners: rim,
+                    material: 0,
+                    smooth: false,
+                });
+            } else {
+                let center = corner(geometry.positions.len(), Vec2::splat(0.5), normal);
+                geometry.positions.push(normal * half_height);
+                for (first, second) in rim.iter().zip(rim.iter().cycle().skip(1)) {
+                    geometry.faces.push(Face {
+                        corners: vec![center.clone(), first.clone(), second.clone()],
+                        material: 0,
+                        smooth: false,
+                    });
+                }
+            }
+        }
+    }
+    geometry
 }
