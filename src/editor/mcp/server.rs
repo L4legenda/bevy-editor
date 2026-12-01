@@ -33,10 +33,10 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::{Bridge, Command, Payload, types::*};
+use super::{Bridge, Command, Payload, modeling::*, scene_tools::*, types::*};
 use crate::project::EditorProject;
 
-const INSTRUCTIONS: &str = "Control the open Bevy Editor project. Read get_editor_state and list_objects first. Object IDs are qualified by scene; obtain new IDs after changing scenes. Mutations appear immediately and use the editor's undo/redo history. Scene edits remain unsaved until save_scene. Finish any active user edit before issuing mutations. capture_viewport returns the rendered 3D view as a PNG image. screenshot_app returns the full rendered editor window.";
+const INSTRUCTIONS: &str = "Control the open Bevy Editor project. Read get_editor_state and list_objects first. Object IDs are qualified by scene; obtain new IDs after changing scenes. Mutations appear immediately and use the editor's undo/redo history. Scene edits remain unsaved until save_scene. Finish any active user edit before issuing mutations. capture_viewport returns the rendered 3D view as a PNG image. screenshot_app returns the full rendered editor window. Use list_scene_presets for allowed names. For modeling, call open_model, poll get_model_state, inspect get_model_geometry, change it with edit_model and persist with save_model.";
 
 fn info() -> ServerConfig {
     ServerConfig::new(
@@ -491,7 +491,7 @@ impl EditorServer {
     }
 
     #[tool(
-        description = "Atomically change a light's name, enabled state, color, intensity, range, shadows or temperature. Can be undone",
+        description = "Atomically change a light's name, enabled state, kind, color, intensity, range, radius, rect size, spot angles, shadows, contact shadows, shadow biases or temperature. Can be undone",
         annotations(
             destructive_hint = true,
             idempotent_hint = true,
@@ -601,6 +601,184 @@ impl EditorServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         self.call(Command::ScreenshotApp, context).await
+    }
+
+    #[tool(
+        description = "List light presets and kinds, lighting presets, HDRI environments, tone maps, shading modes, gizmo tools, hierarchy operations and model operations",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_scene_presets(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ScenePresets, context).await
+    }
+
+    #[tool(
+        description = "Rename a placed model, light, imported object or hierarchy node. Can be undone",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn rename_object(
+        &self,
+        Parameters(args): Parameters<RenameArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Rename(args), context).await
+    }
+
+    #[tool(
+        description = "Duplicate a placed model, light or hierarchy node (with children) next to the original and select the copy. Can be undone",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn duplicate_object(
+        &self,
+        Parameters(args): Parameters<ObjectArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Duplicate(args), context).await
+    }
+
+    #[tool(
+        description = "Edit the scene tree of a .scene document: enable the hierarchy, add a folder, set or clear an object's parent, reorder siblings, reset instance overrides, unpack an instance or insert another scene as an instance. Can be undone",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn edit_hierarchy(
+        &self,
+        Parameters(args): Parameters<HierarchyArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Hierarchy(args), context).await
+    }
+
+    #[tool(
+        description = "Change scene lighting: reset to defaults, apply a lighting preset, or merge ambient, exposure, shadows, tone mapping, fog and HDRI settings. Validated atomically as one undo step",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn set_environment(
+        &self,
+        Parameters(args): Parameters<EnvironmentArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Environment(args), context).await
+    }
+
+    #[tool(
+        description = "Change a scene camera's lens or align it to the current editor view. Move cameras with set_transform. Can be undone",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn set_camera(
+        &self,
+        Parameters(args): Parameters<CameraArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Camera(args), context).await
+    }
+
+    #[tool(
+        description = "Read the gizmo tool, local space, snapping, viewport shading, light gizmo, drawer and play-mode state",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_editor_options(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::GetOptions, context).await
+    }
+
+    #[tool(
+        description = "Change the gizmo tool, local/global space, snapping, viewport shading (wire, solid, material, rendered), light gizmos, scene tree or asset drawer. Does not change scene data",
+        annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_editor_options(
+        &self,
+        Parameters(args): Parameters<OptionsArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Options(args), context).await
+    }
+
+    #[tool(
+        description = "Select an object and smoothly frame it in the editor view",
+        annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn focus_object(
+        &self,
+        Parameters(args): Parameters<ObjectArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Focus(args), context).await
+    }
+
+    #[tool(
+        description = "Start the open scene in a separate game window with unsaved edits, or stop the running game",
+        annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn play_scene(
+        &self,
+        Parameters(args): Parameters<PlayArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::Play(args), context).await
+    }
+
+    #[tool(
+        description = "Open a project GLB from list_assets in the 3D model editor (object mode). Poll get_model_state until status is ready",
+        annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn open_model(
+        &self,
+        Parameters(args): Parameters<OpenModelArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ModelOpen(args), context).await
+    }
+
+    #[tool(
+        description = "Read the open model document: mode, objects with transforms and mesh counts, active and selected objects, component selection, pivot, options, dirty flag and undo/redo counts",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_model_state(
+        &self,
+        Parameters(args): Parameters<ModelArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ModelState(args), context).await
+    }
+
+    #[tool(
+        description = "Read vertex positions and faces (vertex indices, material, normal, centre) of a model object, paginated, to choose components for select_elements",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_model_geometry(
+        &self,
+        Parameters(args): Parameters<GeometryArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ModelGeometry(args), context).await
+    }
+
+    #[tool(
+        description = "Edit the open model: set_mode, select_objects, select_elements, select, set_element_kind, operate (extrude, inset, subdivide, bevel, loop_cut, merge, fill, mirror, UV projection, separate, join and more), bevel, transform_selection, set_object, add_primitive, bisect, set_pivot, assign_material, hide, reveal, undo, redo, set_options, focus, bones and uv. Geometry edits share the model's undo history; save with save_model",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn edit_model(
+        &self,
+        Parameters(args): Parameters<ModelEditArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ModelEdit(args), context).await
+    }
+
+    #[tool(
+        description = "Capture the model editor 3D viewport in any mode as a PNG (up to 1600×1000)",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn capture_model_view(
+        &self,
+        Parameters(args): Parameters<ModelArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(Command::ModelCapture(args), context).await
     }
 }
 

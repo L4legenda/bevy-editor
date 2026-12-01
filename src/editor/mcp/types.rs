@@ -82,6 +82,43 @@ pub(super) struct LightArgs {
     /// Set false to remove the temperature tint, true to enable it.
     pub use_temperature: Option<bool>,
     pub temperature_kelvin: Option<f32>,
+    /// point, spot, directional or rect.
+    pub kind: Option<String>,
+    /// Emitter radius in metres for point and spot lights.
+    pub radius: Option<f32>,
+    /// Rect light width and height in metres.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// Spot cone half angles in degrees; inner must not exceed outer.
+    pub inner_angle: Option<f32>,
+    pub outer_angle: Option<f32>,
+    pub contact_shadows: Option<bool>,
+    pub shadow_depth_bias: Option<f32>,
+    pub shadow_normal_bias: Option<f32>,
+    pub shadow_near: Option<f32>,
+    /// Directional shadow coverage in metres.
+    pub shadow_distance: Option<f32>,
+}
+
+impl LightArgs {
+    /// Extended fields as a partial SceneLight document.
+    pub fn extended(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut patch = serde_json::Map::new();
+        for (key, value) in [
+            ("radius", self.radius), ("width", self.width), ("height", self.height),
+            ("inner_angle", self.inner_angle), ("outer_angle", self.outer_angle),
+            ("shadow_depth_bias", self.shadow_depth_bias), ("shadow_normal_bias", self.shadow_normal_bias),
+            ("shadow_near", self.shadow_near), ("shadow_distance", self.shadow_distance),
+        ] {
+            if let Some(value) = value {
+                patch.insert(key.into(), serde_json::json!(value));
+            }
+        }
+        if let Some(value) = self.contact_shadows {
+            patch.insert("contact_shadows".into(), serde_json::json!(value));
+        }
+        patch
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -144,6 +181,21 @@ pub(super) enum Command {
     Redo,
     Capture,
     ScreenshotApp,
+    Rename(super::scene_tools::RenameArgs),
+    Duplicate(ObjectArgs),
+    Hierarchy(super::scene_tools::HierarchyArgs),
+    Environment(super::scene_tools::EnvironmentArgs),
+    Camera(super::scene_tools::CameraArgs),
+    Options(super::scene_tools::OptionsArgs),
+    GetOptions,
+    Focus(ObjectArgs),
+    Play(super::scene_tools::PlayArgs),
+    ScenePresets,
+    ModelOpen(super::modeling::OpenModelArgs),
+    ModelState(super::modeling::ModelArgs),
+    ModelGeometry(super::modeling::GeometryArgs),
+    ModelEdit(super::modeling::ModelEditArgs),
+    ModelCapture(super::modeling::ModelArgs),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -172,6 +224,7 @@ impl Command {
         !matches!(
             self,
             Self::State | Self::PaintState | Self::PaintPresets | Self::PaintSurfaceParts(_) | Self::Scenes | Self::Objects(_) | Self::Assets(_) | Self::Capture | Self::ScreenshotApp | Self::BakeStatus(_) | Self::PaintCapture(_) | Self::PaintRender(_)
+                | Self::GetOptions | Self::ScenePresets | Self::ModelState(_) | Self::ModelGeometry(_) | Self::ModelCapture(_)
         )
     }
 }

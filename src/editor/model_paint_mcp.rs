@@ -43,9 +43,9 @@ pub(in crate::editor) struct EditArgs {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub(in crate::editor) struct SaveArgs {
-    model_id: usize,
+    pub(in crate::editor) model_id: usize,
     /// Save a new GLB in the source model's directory instead of updating the open GLB.
-    copy_name: Option<String>,
+    pub(in crate::editor) copy_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

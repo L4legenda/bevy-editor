@@ -1,6 +1,8 @@
 //! MCP access to the live editor. All scene changes run on Bevy's main thread.
 mod server;
 mod paint_import;
+mod modeling;
+mod scene_tools;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -122,6 +124,13 @@ struct PendingPaintHistory {
     work: mcp_state::PaintHistoryEdit,
 }
 
+/// A model command routed through the model viewer; answered a few frames later.
+struct DeferredModel {
+    reply: oneshot::Sender<Reply>,
+    model: usize,
+    frames: u8,
+}
+
 struct PendingSurfaceSelection {
     reply: oneshot::Sender<Reply>,
     deadline: Instant,
@@ -231,23 +240,42 @@ fn process(
     drag: Option<Res<ui::AssetDrag>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     surface: Option<Res<viewport::Surface>>,
-    (viewport_targets, app_targets): (
+    (viewport_targets, app_targets, model_canvas): (
         Query<&RenderTarget, With<viewport::EditorCamera>>,
         Query<(&Camera, &RenderTarget), With<IsDefaultUiCamera>>,
+        Query<(&ComputedNode, &UiGlobalTransform), With<ui::model_viewer::Canvas>>,
     ),
     children: Query<&Children>,
     meshes: Query<(&Aabb, &GlobalTransform)>,
     transforms: Query<&GlobalTransform>,
     mut focus: Option<ResMut<InputFocus>>,
-    (mut model_editing, mut paint, mut mesh_requests, real_time, mut paint_io, mut pending_paint, mut pending_history, mut importing, mut browser, mut previews, mut pending_surface): (
+    (mut model_editing, mut paint, mut mesh_requests, real_time, mut paint_io, mut pending_paint, mut pending_history, mut importing, mut browser, mut previews, mut pending_surface, mut shading, mut outbox, mut deferred): (
         Option<ResMut<editing::State>>, Option<ResMut<PaintState>>, Option<ResMut<mesh_tools::Requests>>,
         Res<Time<bevy::time::Real>>, ParamSet<(mcp_state::McpPaintInput, mcp_state::McpOutput, mcp_state::McpBake, mcp_state::McpPreview)>,
         Local<Option<PendingPaintEdit>>, Local<Option<PendingPaintHistory>>, Local<Option<paint_import::Pending>>,
         Option<ResMut<super::browser::Browser>>, Option<ResMut<super::thumbnails::Thumbnails>>,
         Local<Option<PendingSurfaceSelection>>,
+        Option<ResMut<super::scene_shading::Shading>>, Option<ResMut<Messages<super::Action>>>,
+        Local<Vec<DeferredModel>>,
     ),
 ) {
     let Some(inbox) = inbox else { return };
+    deferred.retain_mut(|pending| {
+        if pending.reply.is_closed() {
+            return false;
+        }
+        pending.frames = pending.frames.saturating_sub(1);
+        if pending.frames > 0 {
+            return true;
+        }
+        let result = model_editing
+            .as_deref()
+            .ok_or_else(|| "This editor has no model workspace".to_string())
+            .and_then(|editing| modeling::state(&editor, editing, modeling::ModelArgs { model_id: Some(pending.model) }));
+        let reply = std::mem::replace(&mut pending.reply, oneshot::channel().0);
+        let _ = reply.send(result.map(Payload::Json));
+        false
+    });
     let input_busy = |editor: &Editor, pointer: &viewport::PointerState| {
         editor.pending.is_some()
             || editor.camera_navigation.is_some()
@@ -362,6 +390,69 @@ fn process(
             }
             continue;
         }
+        if model_editing.as_ref().is_some_and(|editing| editing.gesture.is_some())
+            && matches!(job.command, Command::ModelEdit(_) | Command::ModelOpen(_))
+        {
+            let _ = job.reply.send(Err("Finish the active modeling gesture in the editor first".into()));
+            continue;
+        }
+        if matches!(job.command, Command::ModelOpen(_) | Command::ModelState(_) | Command::ModelGeometry(_) | Command::ModelEdit(_)) {
+            let Some(editing) = model_editing.as_deref_mut() else {
+                let _ = job.reply.send(Err("This editor has no model workspace".into()));
+                continue;
+            };
+            let result = match job.command {
+                Command::ModelOpen(args) => modeling::open(&mut editor, editing, args),
+                Command::ModelState(args) => modeling::state(&editor, editing, args),
+                Command::ModelGeometry(args) => modeling::geometry(&editor, editing, args),
+                Command::ModelEdit(args) => {
+                    let model = args.model_id;
+                    match modeling::edit(&editor, editing, args) {
+                        Ok(modeling::Outcome::Done(value)) => Ok(value),
+                        Ok(modeling::Outcome::Dispatch(action)) => {
+                            if let Some(outbox) = outbox.as_deref_mut() {
+                                outbox.write(action);
+                                deferred.push(DeferredModel { reply: job.reply, model, frames: 3 });
+                                continue;
+                            }
+                            Err("This editor has no live model viewport".into())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let _ = job.reply.send(result.map(Payload::Json));
+            continue;
+        }
+        if matches!(job.command, Command::Options(_) | Command::GetOptions) {
+            let result = match job.command {
+                Command::Options(args) => scene_tools::set_options(&mut editor, shading.as_deref_mut(), args),
+                _ => Ok(scene_tools::options(&editor, shading.as_deref())),
+            };
+            let _ = job.reply.send(result.map(Payload::Json));
+            continue;
+        }
+        if let Command::Play(args) = job.command {
+            let result = scene_tools::play(&mut editor, args, |editor| {
+                super::save_editor(editor, &scene, &children, &meshes, &transforms)
+            });
+            let _ = job.reply.send(result.map(Payload::Json));
+            continue;
+        }
+        // Outside Painting mode, save_model writes the edited geometry directly.
+        if let Command::PaintSave(args) = &job.command
+            && args.copy_name.is_none()
+            && let Some(editing) = model_editing.as_deref_mut()
+            && editor.viewing_model == Some(args.model_id)
+            && editing.documents.get(&args.model_id).is_some_and(|doc| doc.mode != super::model_document::Mode::Paint)
+        {
+            let reply = job.reply;
+            editing.start_save_with_reply(args.model_id, &mut editor, Some(Box::new(move |result| {
+                let _ = reply.send(result.map(|path| Payload::Json(json!({"path": path, "copy": false}))));
+            })));
+            continue;
+        }
         if let Command::PaintReplaceMesh(args) = job.command {
             if let (Some(editing), Some(paint), Some(requests)) = (
                 model_editing.as_deref_mut(),
@@ -448,6 +539,45 @@ fn process(
                 Command::PaintCapture(args) => mcp_state::capture(&mut commands, &editor, args, reply),
                 Command::PaintRender(args) => mcp_state::render(&mut commands, &editor, args, reply),
                 _ => unreachable!(),
+            }
+            continue;
+        }
+        if let Command::ModelCapture(args) = &job.command {
+            let region = model_editing
+                .as_deref()
+                .ok_or_else(|| "This editor has no model workspace".to_string())
+                .and_then(|editing| modeling::state(&editor, editing, args.clone()))
+                .and_then(|_| model_canvas.single().map_err(|_| "The model viewport is not visible".to_string()))
+                .and_then(|(node, transform)| {
+                    let size = node.size();
+                    let min = transform.translation - size * 0.5;
+                    (size.min_element() >= 2.0)
+                        .then(|| (min.max(Vec2::ZERO).as_uvec2(), size.as_uvec2()))
+                        .ok_or_else(|| "The model viewport is not visible".to_string())
+                })
+                .and_then(|region| match app_targets.single() {
+                    Ok((camera, target)) if camera.is_active && !matches!(target, RenderTarget::None { .. }) => Ok((region, target.clone())),
+                    _ => Err("This editor has no rendered app window".to_string()),
+                });
+            match region {
+                Ok(((origin, size), target)) => {
+                    let reply = Mutex::new(Some(job.reply));
+                    commands.spawn(Screenshot(target)).observe(move |capture: On<ScreenshotCaptured>| {
+                        let Some(reply) = reply.lock().ok().and_then(|mut reply| reply.take()) else { return };
+                        let image = capture.image.clone();
+                        AsyncComputeTaskPool::get().spawn(async move {
+                            let result = image.try_into_dynamic().map_err(|error| error.to_string()).and_then(|image| {
+                                let x = origin.x.min(image.width().saturating_sub(1));
+                                let y = origin.y.min(image.height().saturating_sub(1));
+                                let width = size.x.min(image.width() - x);
+                                let height = size.y.min(image.height() - y);
+                                png_payload(image.crop_imm(x, y, width, height))
+                            });
+                            let _ = reply.send(result);
+                        }).detach();
+                    });
+                }
+                Err(error) => { let _ = job.reply.send(Err(error)); }
             }
             continue;
         }
@@ -810,7 +940,7 @@ fn execute(editor: &mut Editor, command: Command) -> Result<Value, String> {
     }
     if !matches!(
         command,
-        Command::State | Command::Scenes | Command::Assets(_) | Command::Open(_)
+        Command::State | Command::Scenes | Command::Assets(_) | Command::Open(_) | Command::ScenePresets
     ) && (!editor.ready || !editor.has_scene())
     {
         return Err("Wait for an open scene to finish loading".into());
@@ -878,6 +1008,11 @@ fn execute(editor: &mut Editor, command: Command) -> Result<Value, String> {
         }
         Command::Light(args) => {
             let Selection::Light(id) = resolve(editor, &args.object_id)? else { return Err("Object is not a light".into()); };
+            let before = editor.edits.clone();
+            if let Err(error) = scene_tools::apply_light_patch(editor, id, args.kind.as_deref(), args.extended()) {
+                editor.edits = before;
+                return Err(error);
+            }
             let index = editor.edits.lights.iter().position(|light| light.id == id).ok_or("Unknown light")?;
             let mut light = editor.edits.lights[index].clone();
             if let Some(name) = args.name { light.name = name; }
@@ -888,8 +1023,10 @@ fn execute(editor: &mut Editor, command: Command) -> Result<Value, String> {
             if let Some(shadows) = args.shadows { light.shadows = shadows; }
             if let Some(kelvin) = args.temperature_kelvin { light.temperature = Some(kelvin); }
             if let Some(enabled) = args.use_temperature { light.temperature = enabled.then_some(light.temperature.unwrap_or(6500.0)); }
-            light.validate().map_err(|error| error.to_string())?;
-            let before = editor.edits.clone();
+            if let Err(error) = light.validate() {
+                editor.edits = before;
+                return Err(error.to_string());
+            }
             editor.edits.lights[index] = light;
             editor.initialize_light_environment(id);
             editor.finish_edit(before);
@@ -935,6 +1072,13 @@ fn execute(editor: &mut Editor, command: Command) -> Result<Value, String> {
             editor.view = Transform::from_translation(position).looking_at(target, up);
             Ok(state(editor))
         }
+        Command::Rename(args) => scene_tools::rename(editor, args),
+        Command::Duplicate(args) => scene_tools::duplicate(editor, &args.object_id),
+        Command::Hierarchy(args) => scene_tools::hierarchy(editor, args),
+        Command::Environment(args) => scene_tools::environment(editor, args),
+        Command::Camera(args) => scene_tools::camera(editor, args),
+        Command::Focus(args) => scene_tools::focus(editor, &args.object_id),
+        Command::ScenePresets => Ok(scene_tools::presets()),
         Command::Undo | Command::Redo => {
             let selected=editor.hierarchy_selection_snapshot();
             let redo = matches!(command, Command::Redo);
@@ -947,7 +1091,9 @@ fn execute(editor: &mut Editor, command: Command) -> Result<Value, String> {
             if editor.selection.is_some_and(|target| editor.pose(target).is_none() && target != Selection::Environment) { editor.select(None); }
             Ok(state(editor))
         }
-        Command::Save | Command::Capture | Command::ScreenshotApp | Command::PaintState | Command::PaintOpen(_) | Command::PaintImport(_) | Command::PaintReplaceMesh(_) | Command::PaintPresets | Command::PaintEdit(_) | Command::PaintStroke(_) | Command::PaintFill(_) | Command::PaintSurfaceParts(_) | Command::PaintSelectSurface(_) | Command::PaintSave(_) | Command::PaintPresetSave(_) | Command::PaintPresetImport(_) | Command::PaintPresetExport(_) | Command::PaintExport(_) | Command::PaintExportMesh(_) | Command::BakeStatus(_) | Command::BakeStart(_) | Command::BakeCancel(_) | Command::BakeLevels(_) | Command::PaintView(_) | Command::CagePreview(_) | Command::PaintCapture(_) | Command::PaintRender(_) => {
+        Command::Save | Command::Capture | Command::ScreenshotApp | Command::PaintState | Command::PaintOpen(_) | Command::PaintImport(_) | Command::PaintReplaceMesh(_) | Command::PaintPresets | Command::PaintEdit(_) | Command::PaintStroke(_) | Command::PaintFill(_) | Command::PaintSurfaceParts(_) | Command::PaintSelectSurface(_) | Command::PaintSave(_) | Command::PaintPresetSave(_) | Command::PaintPresetImport(_) | Command::PaintPresetExport(_) | Command::PaintExport(_) | Command::PaintExportMesh(_) | Command::BakeStatus(_) | Command::BakeStart(_) | Command::BakeCancel(_) | Command::BakeLevels(_) | Command::PaintView(_) | Command::CagePreview(_) | Command::PaintCapture(_) | Command::PaintRender(_)
+        | Command::Options(_) | Command::GetOptions | Command::Play(_) | Command::ModelOpen(_) | Command::ModelState(_)
+        | Command::ModelGeometry(_) | Command::ModelEdit(_) | Command::ModelCapture(_) => {
             Err("This operation requires the live editor".into())
         }
     }

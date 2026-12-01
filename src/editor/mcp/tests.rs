@@ -37,7 +37,7 @@ async fn sdk_client_discovers_tools_and_changes_the_live_app_over_http() {
     );
     let client = ().serve(transport).await.unwrap();
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 42);
+    assert_eq!(tools.tools.len(), 57);
     for name in [
         "get_editor_state",
         "get_paint_state",
@@ -2167,4 +2167,175 @@ fn saving_uses_loaded_geometry_and_never_writes_before_validation_succeeds() {
     assert!(contents.models[0].bounds.is_some());
     assert_eq!(app.world().resource::<Editor>().edits, contents);
     assert!(!app.world().resource::<Editor>().dirty());
+}
+
+#[test]
+fn scene_tools_rename_duplicate_and_share_undo() {
+    let mut editor = editor();
+    let id = add_model(&mut editor);
+    let renamed = execute(&mut editor, Command::Rename(scene_tools::RenameArgs { object_id: id.clone(), name: "Главный куб".into() })).unwrap();
+    assert_eq!(renamed["name"], "Главный куб");
+    assert!(execute(&mut editor, Command::Rename(scene_tools::RenameArgs { object_id: id.clone(), name: "  ".into() })).is_err());
+    let copies = execute(&mut editor, Command::Duplicate(ObjectArgs { object_id: id.clone() })).unwrap();
+    assert_eq!(copies["copies"].as_array().unwrap().len(), 1);
+    assert_eq!(editor.edits.models.len(), 2);
+    assert_eq!(copies["copies"][0]["name"], "Главный куб");
+    assert_eq!(editor.undo.len(), 3);
+    execute(&mut editor, Command::Undo).unwrap();
+    assert_eq!(editor.edits.models.len(), 1);
+    let presets = execute(&mut editor, Command::ScenePresets).unwrap();
+    assert!(presets["environment_presets"].as_array().unwrap().iter().any(|p| p == "forest"));
+    assert!(presets["model_operations"].as_array().unwrap().iter().any(|p| p == "extrude"));
+}
+
+#[test]
+fn environment_settings_merge_atomically_and_reject_unknown_fields() {
+    let mut editor = editor();
+    let args = |value: Value| Command::Environment(serde_json::from_value(value).unwrap());
+    let result = execute(&mut editor, args(json!({"settings": {"exposure_ev100": 11.5, "hdri": "forest",
+        "fog": {"color": [0.5, 0.5, 0.6], "start": 5.0, "end": 40.0}, "tonemapping": "tony_mc_mapface"}}))).unwrap();
+    assert_eq!(result["environment"]["hdri"], "forest");
+    assert_eq!(editor.environment().exposure_ev100, 11.5);
+    assert_eq!(editor.undo.len(), 1);
+    let saved = editor.edits.clone();
+    for bad in [json!({"settings": {"nope": 1}}), json!({"settings": {"fog": {"color": [0,0,0], "start": 10.0, "end": 1.0}}}),
+        json!({"lighting_preset": "disco"})] {
+        assert!(execute(&mut editor, args(bad)).is_err());
+        assert_eq!(editor.edits, saved);
+    }
+    execute(&mut editor, args(json!({"lighting_preset": "studio"}))).unwrap();
+    assert!(!editor.edits.lights.is_empty());
+    execute(&mut editor, args(json!({"reset": true}))).unwrap();
+    assert!(editor.edits.lighting.is_none());
+    assert_eq!(editor.undo.len(), 3);
+}
+
+#[test]
+fn lights_accept_every_property_and_kind_changes_atomically() {
+    let mut editor = editor();
+    let light = execute(&mut editor, Command::AddLight(AddLightArgs { preset: Some("bulb".into()), position: None })).unwrap();
+    let id = light["id"].clone();
+    let set = |editor: &mut Editor, value: Value| {
+        let mut value = value;
+        value["object_id"] = id.clone();
+        execute(editor, Command::Light(serde_json::from_value(value).unwrap()))
+    };
+    let original = editor.edits.clone();
+    assert!(set(&mut editor, json!({"kind": "spot", "inner_angle": 50.0, "outer_angle": 20.0})).is_err());
+    assert_eq!(editor.edits, original);
+    assert!(set(&mut editor, json!({"kind": "laser"})).is_err());
+    assert_eq!(editor.edits, original);
+    let changed = set(&mut editor, json!({"kind": "spot", "inner_angle": 10.0, "outer_angle": 30.0, "radius": 0.05,
+        "contact_shadows": true, "intensity": 900.0})).unwrap();
+    assert_eq!(changed["light"]["kind"], "spot");
+    assert_eq!(changed["light"]["outer_angle"], 30.0);
+    assert_eq!(editor.undo.len(), 2);
+    execute(&mut editor, Command::Undo).unwrap();
+    assert_eq!(editor.edits, original);
+}
+
+#[test]
+fn cameras_options_and_hierarchy_validate_their_targets() {
+    let mut editor = editor();
+    let camera = object_id(&editor, Selection::Camera(0));
+    let before = editor.edits.clone();
+    assert!(execute(&mut editor, Command::Camera(scene_tools::CameraArgs { object_id: camera.clone(), lens: Some(-5.0), align_to_view: false })).is_err());
+    assert_eq!(editor.edits, before);
+    let lens = execute(&mut editor, Command::Camera(scene_tools::CameraArgs { object_id: camera.clone(), lens: Some(40.0), align_to_view: true })).unwrap();
+    assert_eq!(lens["lens"], 40.0);
+    let options = scene_tools::set_options(&mut editor, None, serde_json::from_value(json!({"tool": "rotate", "snap": true, "local_space": true})).unwrap()).unwrap();
+    assert_eq!(options["tool"], "rotate");
+    assert!(editor.snap && editor.local_space);
+    assert!(scene_tools::set_options(&mut editor, None, serde_json::from_value(json!({"shading": "solid"})).unwrap()).is_err());
+    let mut shading = super::super::scene_shading::Shading::default();
+    let options = scene_tools::set_options(&mut editor, Some(&mut shading), serde_json::from_value(json!({"shading": "wire"})).unwrap()).unwrap();
+    assert_eq!(options["shading"], "wire");
+    // Legacy JSON levels have no editable hierarchy.
+    assert!(execute(&mut editor, Command::Hierarchy(serde_json::from_value(json!({"operation": "add_folder"})).unwrap())).is_err());
+    let focused = execute(&mut editor, Command::Focus(ObjectArgs { object_id: camera })).unwrap();
+    assert_eq!(focused["selected"], true);
+    assert!(editor.focus);
+}
+
+fn model_fixture() -> (Editor, editing::State) {
+    use super::super::{model_document::{self, Document, MaterialSlot, Object, glb::Glb}, model_mesh::Geometry};
+    let source = Glb::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model-edit/warped-cube.glb")).unwrap();
+    let mut geometry = Geometry::default();
+    model_document::from_mesh(&Mesh::from(Cuboid::from_size(Vec3::ONE)), &mut geometry, 0).unwrap();
+    let object = Object {
+        id: 1, source_node: None, name: "Cube".into(), geometry: geometry.into(), transform: Transform::IDENTITY,
+        materials: vec![MaterialSlot { bake_fixes: default(), authored: None, paint: None, material: default(), source: json!({}) }],
+        hidden: false,
+    };
+    let mut editor = editor();
+    editor.viewing_model = Some(0);
+    let mut editing = editing::State::default();
+    editing.documents.insert(0, Document::new(source, vec![object]));
+    (editor, editing)
+}
+
+fn model_edit(editor: &Editor, editing: &mut editing::State, edit: Value) -> Result<Value, String> {
+    let args = serde_json::from_value(json!({"model_id": 0, "edit": edit})).map_err(|e| e.to_string())?;
+    match modeling::edit(editor, editing, args)? {
+        modeling::Outcome::Done(value) => Ok(value),
+        modeling::Outcome::Dispatch(_) => Ok(json!("dispatched")),
+    }
+}
+
+#[test]
+fn model_editing_selects_components_runs_operations_and_undoes() {
+    use super::super::model_document::Mode;
+    let (editor, mut editing) = model_fixture();
+    let state = modeling::state(&editor, &editing, modeling::ModelArgs::default()).unwrap();
+    assert_eq!(state["status"], "ready");
+    let faces = state["objects"][0]["faces"].as_u64().unwrap();
+    assert_eq!(model_edit(&editor, &mut editing, json!({"operation": "set_mode", "mode": "edit"})).unwrap(), "dispatched");
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "select_elements", "kind": "face", "indices": [0]})).is_err());
+    editing.documents.get_mut(&0).unwrap().set_mode(Mode::Edit);
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "select_elements", "kind": "face", "indices": [999]})).is_err());
+    let selected = model_edit(&editor, &mut editing, json!({"operation": "select_elements", "kind": "face", "indices": [0]})).unwrap();
+    assert_eq!(selected["selection"]["selected_face_count"], 1);
+    let extruded = model_edit(&editor, &mut editing, json!({"operation": "operate", "name": "extrude", "amount": 0.25})).unwrap();
+    assert!(extruded["objects"][0]["faces"].as_u64().unwrap() > faces);
+    assert_eq!(extruded["undo_count"], 1);
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "operate", "name": "explode"})).is_err());
+    let moved = model_edit(&editor, &mut editing, json!({"operation": "transform_selection", "translate": [0.0, 0.5, 0.0]})).unwrap();
+    assert_eq!(moved["undo_count"], 2);
+    let geometry = modeling::geometry(&editor, &editing, serde_json::from_value(json!({"model_id": 0, "limit": 2000})).unwrap()).unwrap();
+    assert_eq!(geometry["faces"].as_array().unwrap().len() as u64, moved["objects"][0]["faces"].as_u64().unwrap());
+    model_edit(&editor, &mut editing, json!({"operation": "select", "action": "all"})).unwrap();
+    model_edit(&editor, &mut editing, json!({"operation": "set_element_kind", "kind": "edge"})).unwrap();
+    model_edit(&editor, &mut editing, json!({"operation": "select_elements", "kind": "edge", "edges": [[0, 1]]})).unwrap_or_else(|_| {
+        let edge = geometry["faces"][0]["vertices"].as_array().unwrap();
+        model_edit(&editor, &mut editing, json!({"operation": "select_elements", "kind": "edge", "edges": [[edge[0], edge[1]]]})).unwrap()
+    });
+    let beveled = model_edit(&editor, &mut editing, json!({"operation": "bevel", "amount": 0.05, "segments": 2})).unwrap();
+    assert_eq!(beveled["undo_count"], 3);
+    let undone = model_edit(&editor, &mut editing, json!({"operation": "undo", "steps": 3})).unwrap();
+    assert_eq!(undone["objects"][0]["faces"].as_u64().unwrap(), faces);
+    assert_eq!(undone["redo_count"], 3);
+}
+
+#[test]
+fn model_objects_and_primitives_are_validated_and_undoable() {
+    let (editor, mut editing) = model_fixture();
+    let added = model_edit(&editor, &mut editing, json!({"operation": "add_primitive", "shape": "sphere", "size": 2.0, "position": [3.0, 0.0, 0.0], "name": "Шар"})).unwrap();
+    assert_eq!(added["objects"].as_array().unwrap().len(), 2);
+    assert_eq!(added["objects"][1]["name"], "Шар");
+    assert_eq!(added["active_object"], 2);
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "set_object", "object_id": 2, "scale": [0.0, 1.0, 1.0]})).is_err());
+    let set = model_edit(&editor, &mut editing, json!({"operation": "set_object", "object_id": 2, "position": [0.0, 2.0, 0.0], "rotation_degrees": [0.0, 90.0, 0.0]})).unwrap();
+    assert_eq!(set["objects"][1]["position"], json!([0.0, 2.0, 0.0]));
+    model_edit(&editor, &mut editing, json!({"operation": "select_objects", "ids": [1, 2]})).unwrap();
+    let joined = model_edit(&editor, &mut editing, json!({"operation": "operate", "name": "join"})).unwrap();
+    assert_eq!(joined["objects"].as_array().unwrap().len(), 1);
+    model_edit(&editor, &mut editing, json!({"operation": "undo"})).unwrap();
+    let hidden = model_edit(&editor, &mut editing, json!({"operation": "hide"})).unwrap();
+    assert!(hidden["objects"].as_array().unwrap().iter().all(|o| o["hidden"] == true));
+    model_edit(&editor, &mut editing, json!({"operation": "reveal"})).unwrap();
+    let options = model_edit(&editor, &mut editing, json!({"operation": "set_options", "xray": true, "proportional": true, "influence": 2.0})).unwrap();
+    assert_eq!(options["options"]["xray"], true);
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "bones", "action": "add"})).is_err());
+    assert!(model_edit(&editor, &mut editing, json!({"operation": "uv", "action": "unwrap"})).is_err());
+    assert!(modeling::state(&editor, &editing, modeling::ModelArgs { model_id: Some(5) }).is_err());
 }
