@@ -191,6 +191,8 @@ pub(super) fn tree(commands: &mut Commands, parent: Entity, font: &Handle<Font>,
             !hidden && light.is_none_or(|light| light.enabled),
             if entry.instance.is_some() {
                 icons::Glyph::Layers
+            } else if entry.entity.components.contains_key(crate::hierarchy::FOG_COMPONENT) {
+                icons::Glyph::Fog
             } else if has_children && !collapsed {
                 icons::Glyph::FolderOpen
             } else {

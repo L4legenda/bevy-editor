@@ -159,6 +159,7 @@ mod tests {
             hidden: false,
         };
         let base = Snapshot {
+            image_reference: None,
             paint_set: None,
             mesh_replacement: false,
             bake_settings: default(),

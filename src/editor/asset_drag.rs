@@ -20,6 +20,7 @@ pub(crate) enum DropTarget {
     GenerationSource,
     Dialogue { document: usize, local: Vec2 },
     ModelReference { document: usize, point: Vec2 },
+    ModelImageReference(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -160,9 +161,17 @@ fn can_place(entry: Entry, browser: &Browser, editor: &Editor) -> bool {
         && ((editor.definition().is_native()
             && matches!(entry,Entry::Scene {room,..} if room!=editor.room && editor.project.scenes.get(room).is_some_and(|s|s.is_native())))
             || matches!(entry, Entry::Image(index) if browser.files.get(index).is_some())
+            || (editor.definition().is_native() && is_fog(entry, browser))
             || browser
                 .model_asset(&editor.project.catalog, entry)
                 .is_some())
+}
+
+fn is_fog(entry: Entry, browser: &Browser) -> bool {
+    matches!(entry, Entry::File(index) if browser
+        .files
+        .get(index)
+        .is_some_and(|file| crate::editor::fog_volume::is_preset(&file.path)))
 }
 
 fn scene_target_contains(
@@ -223,11 +232,13 @@ pub(crate) fn pointer(
     lighting: Option<Res<LightingUi>>,
     viewer: Option<Res<ImageViewer>>,
     narrative: Option<Res<NarrativeUi>>,
-    (canvas, image_canvas, image_controls, transform_panel): (
+    (canvas, image_canvas, image_controls, transform_panel, model_canvas, model_edit): (
         Query<(&ComputedNode, &UiGlobalTransform, Option<&CalculatedClip>)>,
         Query<Entity, With<ImageCanvas>>,
         Query<(&ComputedNode, &UiGlobalTransform), With<CanvasControl>>,
         TransformPanelAreas,
+        Query<Entity, With<crate::editor::ui::model_viewer::Canvas>>,
+        Option<Res<crate::editor::ui::model_viewer::editing::State>>,
     ),
 ) {
     drag.cancelled_this_frame = false;
@@ -359,6 +370,21 @@ pub(crate) fn pointer(
                 Some(DropTarget::ModelReference { document, point })
             })
             .or_else(|| {
+                let model = editor.viewing_model?;
+                let edit = model_edit.as_ref()?;
+                let Entry::Image(file) = payload.entry else { return None };
+                if editor.viewing_image.is_some()
+                    || edit.mode(Some(model)) != crate::editor::model_document::Mode::Edit
+                    || !edit.documents.contains_key(&model)
+                    || motion.covers(cursor, &window)
+                    || browser.files.get(file).is_none()
+                {
+                    return None;
+                }
+                let (node, transform, clip) = canvas.get(model_canvas.single().ok()?).ok()?;
+                hit(node, transform, clip, physical).then_some(DropTarget::ModelImageReference(model))
+            })
+            .or_else(|| {
                 (can_place(payload.entry, &browser, &editor)
                     && !transform_panel_covers(&transform_panel, cursor)
                     && scene_target_contains(&editor, &window, &motion, cursor))
@@ -373,6 +399,13 @@ pub(crate) fn pointer(
                 }
                 DropTarget::Scene(position) => {
                     actions.write(Action::DropAsset(payload.entry, position));
+                }
+                DropTarget::ModelImageReference(model) => {
+                    if let Entry::Image(file) = payload.entry {
+                        actions.write(Action::DropModelImageReference {
+                            file, model, scan_revision: payload.scan_revision,
+                        });
+                    }
                 }
                 DropTarget::ModelReference { document, point } => {
                     actions.write(Action::DropModelReference {
@@ -476,6 +509,8 @@ pub(crate) fn visuals(
         Some(DropTarget::Scene(_)) => (
             if matches!(payload.entry, Entry::Image(_)) {
                 "Добавить референс · Esc — отмена"
+            } else if is_fog(payload.entry, &browser) {
+                "Добавить туман · Esc — отмена"
             } else if placement.loading() {
                 "Загрузка…"
             } else {
@@ -485,6 +520,7 @@ pub(crate) fn visuals(
             BLUE,
         ),
         Some(DropTarget::Dialogue { .. }) => ("Создать ноду диалога".into(), BLUE),
+        Some(DropTarget::ModelImageReference(_)) => ("Добавить изображение-референс".into(), BLUE),
         Some(DropTarget::ModelReference { .. }) => ("Добавить слой-референс".into(), BLUE),
         Some(DropTarget::GenerationSource) => {
             ("Использовать в 3D генерации · Esc — отмена".into(), GREEN)

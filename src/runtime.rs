@@ -6,6 +6,21 @@ use bevy::prelude::*;
 pub(crate) mod fbx;
 #[cfg(feature = "game")]
 pub use fbx::FbxPlugin;
+#[cfg(feature = "game")]
+pub(crate) mod impostor;
+#[cfg(feature = "game")]
+pub use impostor::ImpostorPlugin;
+#[cfg(feature = "game")]
+pub(crate) mod fog;
+#[cfg(feature = "game")]
+mod fog_render;
+#[cfg(feature = "game")]
+pub use fog::{FogDisturber, FogVolume, FogVolumePlugin};
+
+#[cfg(feature = "game")]
+mod render_performance;
+#[cfg(feature = "game")]
+pub use render_performance::{RenderPerformance, RenderPerformancePlugin, ScalableGameCamera};
 
 #[cfg(all(feature = "game", not(target_arch = "wasm32")))]
 mod game;

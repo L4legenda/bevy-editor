@@ -136,6 +136,7 @@ pub(super) struct PointerState {
 pub(super) enum TransformHandle {
     Axis { tool: Tool, axis: usize },
     Plane { normal: usize },
+    FogFace { axis: usize, positive: bool },
     ViewTranslation,
     ViewRotation,
 }
@@ -775,6 +776,80 @@ fn distance_to_segment(point: Vec2, a: Vec2, b: Vec2) -> f32 {
     point.distance(a + segment * t)
 }
 
+struct FogFace {
+    handle: TransformHandle,
+    center: Vec3,
+    outward: Vec3,
+    local: Transform,
+}
+
+/// Fog handles use the volume's exact affine, including its parent transform.
+fn fog_faces(editor: &Editor, selection: Selection) -> Option<impl Iterator<Item = FogFace>> {
+    let Selection::Node(key) = selection else {
+        return None;
+    };
+    if editor.multiple_selected() || editor.object_hidden(selection) {
+        return None;
+    }
+    let graph = editor.edits.hierarchy.as_ref()?;
+    graph.fog_volume(key)?;
+    let node = graph.node(key)?;
+    let affine = node.affine();
+    let local = node.local().transform();
+    Some((0..3).flat_map(move |axis| {
+        [false, true].map(move |positive| {
+            let offset = face_axis(axis, positive);
+            let center = affine.transform_point3(offset * 0.5);
+            let outward = affine.transform_vector3(offset) / local.scale[axis].abs();
+            FogFace {
+                handle: TransformHandle::FogFace { axis, positive },
+                center,
+                outward,
+                local,
+            }
+        })
+    }))
+}
+
+fn face_axis(axis: usize, positive: bool) -> Vec3 {
+    let mut offset = Vec3::ZERO;
+    offset[axis] = if positive { 1.0 } else { -1.0 };
+    offset
+}
+
+/// Resize one local axis about the opposite face.
+fn resize_fog_face(mut pose: Transform, axis: usize, positive: bool, size: f32) -> Transform {
+    let original = pose.scale[axis].abs();
+    let sign = pose.scale[axis].signum();
+    pose.scale[axis] = size * sign;
+    pose.translation += pose.rotation * (face_axis(axis, positive) * (size - original) * sign * 0.5);
+    pose
+}
+
+#[test]
+fn fog_resize_keeps_the_opposite_face_fixed_under_a_scaled_parent() {
+    let parent = Transform::from_xyz(3.0, 2.0, 1.0).with_scale(Vec3::new(2.0, 1.0, 0.5));
+    let local = Transform::from_xyz(1.0, 2.0, 3.0)
+        .with_rotation(Quat::from_rotation_y(0.6))
+        .with_scale(Vec3::new(-4.0, 2.0, 6.0));
+    let before = parent.compute_affine() * local.compute_affine();
+    for axis in 0..3 {
+        let original = local.scale[axis].abs();
+        for positive in [false, true] {
+            let direction = face_axis(axis, positive);
+            let face = direction * 0.5;
+            for delta in [-1.0, 2.0] {
+                let resized = resize_fog_face(local, axis, positive, original + delta);
+                let after = parent.compute_affine() * resized.compute_affine();
+                assert!(before.transform_point3(-face).abs_diff_eq(after.transform_point3(-face), 1e-5));
+                let expected = before.transform_point3(face)
+                    + before.transform_vector3(direction * (delta / original));
+                assert!(after.transform_point3(face).abs_diff_eq(expected, 1e-5));
+            }
+        }
+    }
+}
+
 fn handle_at(
     editor: &Editor,
     selection: Selection,
@@ -982,6 +1057,11 @@ pub(super) fn manipulate(
                         }
                     }
                     Tool::Move => pose.translation += drag.direction * snap(delta, 0.25),
+                    Tool::Scale if let TransformHandle::FogFace { axis, positive } = drag.handle => {
+                        let original = pose.scale[axis].abs();
+                        let size = (original + snap(delta, 0.1)).clamp(original.min(0.01), 1000.0);
+                        pose = resize_fog_face(pose, axis, positive, size);
+                    }
                     Tool::Scale => {
                         let original = if editor.local_space {
                             pose.scale[drag.axis].abs()
@@ -1016,7 +1096,17 @@ pub(super) fn manipulate(
                     && pose.translation.abs().max_element() <= 1000.0
                     && crate::Pose::from(pose).valid()
                 {
-                    if pointer.group_start.len() <= 1
+                    if let TransformHandle::FogFace { .. } = drag.handle
+                        && let Selection::Node(key) = drag.selection
+                    {
+                        let next = crate::Pose::from(pose);
+                        if editor.edits.hierarchy.as_ref()
+                            .and_then(|graph| graph.node(key))
+                            .is_some_and(|node| node.local() != next)
+                        {
+                            editor.edit_poses(|graph| graph.set_local(key, next));
+                        }
+                    } else if pointer.group_start.len() <= 1
                         && pointer
                             .group_start
                             .first()
@@ -1127,15 +1217,20 @@ pub(super) fn manipulate(
     {
         let pose = pose.transform();
         let rotation_radius = rotation_radius(camera, view, pose.translation);
-        pointer.hover = handle_at(
-            &editor,
-            selection,
-            pose,
-            camera,
-            view,
-            cursor,
-            rotation_radius,
-        );
+        let face = fog_faces(&editor, selection).and_then(|faces| {
+            faces.filter_map(|face| {
+                let point = camera.world_to_viewport(&global, face.center).ok()?;
+                let distance = cursor.distance_squared(point);
+                (distance < 9.0_f32.powi(2)).then_some((face, point, distance))
+            })
+            .min_by(|(a, _, ad), (b, _, bd)| ad.total_cmp(bd).then_with(|| {
+                a.center.distance_squared(view.translation)
+                    .total_cmp(&b.center.distance_squared(view.translation))
+            }))
+        });
+        pointer.hover = face.as_ref().map(|(face, _, _)| face.handle).or_else(|| {
+            handle_at(&editor, selection, pose, camera, view, cursor, rotation_radius)
+        });
         if let Some(handle) = pointer.hover
             && mouse.just_pressed(MouseButton::Left)
         {
@@ -1145,6 +1240,7 @@ pub(super) fn manipulate(
                 .filter_map(|target| editor.pose(target).map(|p| (target, p.transform())))
                 .collect();
             let (tool, axis, direction) = match handle {
+                TransformHandle::FogFace { axis, .. } => (Tool::Scale, axis, Vec3::ZERO),
                 TransformHandle::Axis { tool, axis } => {
                     (tool, axis, direction(&editor, pose, axis))
                 }
@@ -1163,6 +1259,24 @@ pub(super) fn manipulate(
                         .map(|start| (end - start) / length)
                 })
                 .unwrap_or(Vec2::X);
+            let (start, pixels_per_metre) = if let Some((face, point, _)) = face {
+                let FogFace { center, outward, local, .. } = face;
+                let span = self::length(camera, view, center);
+                let step = span * 0.05 / outward.length().max(1e-6);
+                let pixels = camera
+                    .world_to_viewport(&global, center + outward * step)
+                    .map_or(Vec2::ZERO, |end| (end - point) / step);
+                // Head-on faces have no projected axis. Use a vertical drag there.
+                let fallback = Vec2::NEG_Y * (87.5 * outward.length() / span);
+                let pixels = if pixels.length() < fallback.length() * 0.15 {
+                    fallback
+                } else {
+                    pixels
+                };
+                (local, pixels)
+            } else {
+                (pose, pixels_per_metre)
+            };
             pointer.drag = Some(Drag {
                 selection,
                 handle,
@@ -1171,7 +1285,7 @@ pub(super) fn manipulate(
                 direction,
                 frame: editor.gizmo_rotation(pose),
                 before: editor.edits.clone(),
-                start: pose,
+                start,
                 cursor,
                 pixels_per_metre,
                 scale_length: if tool == Tool::Rotate {
@@ -1271,6 +1385,19 @@ pub(super) fn draw(
         return;
     }
     super::lighting_gizmos::draw(&editor, camera, view, &mut handles);
+    draw_fog_boxes(&editor, &mut handles);
+    if let Some(selection) = editor.selection
+        && let Some(faces) = fog_faces(&editor, selection)
+    {
+        for FogFace { handle, center, .. } in faces {
+            let color = handle_color(&pointer, handle, Color::srgb(1.0, 0.23, 0.32));
+            let radius = length(camera, view, center) * (6.0 / 87.5);
+            let facing = Isometry3d::new(center, view.rotation);
+            handles.circle(facing, radius, Color::WHITE);
+            handles.circle(facing, radius * 0.67, color);
+            handles.circle(facing, radius * 0.32, color);
+        }
+    }
     for shot in shots(&editor) {
         if editor.object_hidden(Selection::Camera(shot)) {
             continue;
@@ -1355,6 +1482,36 @@ pub(super) fn draw(
             for (a, b) in universal_ring_segments(pivot, axis, radius, view, frame) {
                 handles.line(a, b, color);
             }
+        }
+    }
+}
+
+/// Fog volumes are invisible from inside and hard to pick, so their boxes and
+/// layer tops stay outlined.
+fn draw_fog_boxes(editor: &Editor, handles: &mut Gizmos<TransformGizmos>) {
+    const FOG_BOX: Color = Color::srgba(0.70, 0.80, 0.95, 0.45);
+    let Some(graph) = editor.edits.hierarchy.as_ref().filter(|_| editor.has_scene()) else {
+        return;
+    };
+    for (key, settings) in graph.fog_volumes() {
+        let target = Selection::Node(key);
+        if editor.object_hidden(target) {
+            continue;
+        }
+        let affine = graph.node(key).unwrap().affine();
+        let selected = editor.is_selected(target);
+        let color = if selected { HIGHLIGHT } else { FOG_BOX };
+        let corner = |x: f32, y: f32, z: f32| affine.transform_point3(Vec3::new(x, y, z));
+        let ring = |y: f32| [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, z)| corner(x, y, z));
+        let (bottom, top) = (ring(-0.5), ring(0.5));
+        handles.lineloop(bottom, color);
+        handles.lineloop(top, color);
+        for (a, b) in bottom.into_iter().zip(top) {
+            handles.line(a, b, color);
+        }
+        if selected {
+            // Where the undisturbed layer ends.
+            handles.lineloop(ring(settings.height - 0.5), color.with_alpha(0.6));
         }
     }
 }

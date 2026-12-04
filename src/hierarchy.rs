@@ -34,6 +34,15 @@ impl<T> TreeDrop<T> {
     }
 }
 
+/// Scene component holding serialized [`crate::FogVolumeSettings`].
+pub const FOG_COMPONENT: &str = "fog_volume";
+fn fog_settings(entity: &SceneEntity) -> Option<crate::FogVolumeSettings> {
+    let settings: crate::FogVolumeSettings =
+        serde_json::from_value(entity.components.get(FOG_COMPONENT)?.clone()).ok()?;
+    settings.validate().ok()?;
+    Some(settings)
+}
+
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
@@ -935,6 +944,66 @@ impl SceneHierarchy {
         self.source.entities.push(e);
         self.resolve(None)?;
         Ok(self.by_id(&id).unwrap().key)
+    }
+    /// Adds a fog box; the pose's scale is the box size and the layer rests on its floor.
+    pub fn add_fog_volume(
+        &mut self,
+        parent: Option<u32>,
+        name: &str,
+        pose: Pose,
+        settings: &crate::FogVolumeSettings,
+    ) -> io::Result<u32> {
+        settings.validate()?;
+        let id = self.new_id("fog");
+        let mut entity = SceneEntity::new(&id);
+        entity.name = Some(name.to_owned());
+        entity.parent = parent
+            .and_then(|k| self.node(k))
+            .map(|n| n.entity.id.clone());
+        entity.transform = crate::scene_io::transform(pose);
+        entity.components.insert(
+            FOG_COMPONENT.into(),
+            serde_json::to_value(settings).map_err(invalid)?,
+        );
+        self.source.entities.push(entity);
+        self.resolve(None)?;
+        Ok(self.by_id(&id).unwrap().key)
+    }
+    /// Fog settings of a node, or `None` when it is not a fog volume or the
+    /// stored value no longer parses.
+    pub fn fog_volume(&self, key: u32) -> Option<crate::FogVolumeSettings> {
+        fog_settings(&self.node(key)?.entity)
+    }
+    /// Keys and settings of every fog volume, in hierarchy order.
+    pub fn fog_volumes(&self) -> impl Iterator<Item = (u32, crate::FogVolumeSettings)> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|n| Some((n.key, fog_settings(&n.entity)?)))
+    }
+    pub fn set_fog_volume(
+        &mut self,
+        key: u32,
+        settings: &crate::FogVolumeSettings,
+    ) -> io::Result<()> {
+        settings.validate()?;
+        let node = self
+            .node(key)
+            .ok_or_else(|| invalid("Object no longer exists"))?;
+        if !node.entity.components.contains_key(FOG_COMPONENT) {
+            return Err(invalid("Объект не является туманом"));
+        }
+        let id = node.entity.id.clone();
+        self.patch(
+            &id,
+            EntityPatch {
+                components: BTreeMap::from([(
+                    FOG_COMPONENT.into(),
+                    serde_json::to_value(settings).map_err(invalid)?,
+                )]),
+                ..Default::default()
+            },
+        )?;
+        self.resolve(None)
     }
     pub fn add_light(&mut self, light: crate::SceneLight) -> io::Result<u32> {
         let id = self.new_id("light");

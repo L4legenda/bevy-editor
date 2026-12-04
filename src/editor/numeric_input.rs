@@ -171,7 +171,7 @@ fn parse_value(editor: &Editor, draft: &Draft, text: &str) -> Result<f32, &'stat
                 Err("Угол обзора: от 5 до 145°")
             }
         }
-        Field::Light(_) | Field::Environment(_) => editor
+        Field::Light(_) | Field::Environment(_) | Field::Fog(_) => editor
             .validate_lighting_field(draft.field, value)
             .map(|()| value),
         _ => Ok(value),

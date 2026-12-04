@@ -76,13 +76,20 @@ pub(super) struct ShadingButton(Mode, bool);
 #[derive(Component)]
 pub(super) struct ShadingToolbar;
 
-pub(super) fn setup(commands: &mut Commands, canvas: Entity) {
-    setup_toolbar(commands, canvas, false);
+#[derive(Component)]
+struct ParallaxControl {
+    button: Entity,
+    scene: bool,
+}
+
+pub(super) fn setup(commands: &mut Commands, canvas: Entity, font: &Handle<Font>) {
+    setup_toolbar(commands, canvas, font, false);
 }
 
 pub(in crate::editor) fn setup_toolbar(
     commands: &mut Commands,
     canvas: Entity,
+    font: &Handle<Font>,
     scene: bool,
 ) -> Entity {
     let group = surface(
@@ -159,7 +166,99 @@ pub(in crate::editor) fn setup_toolbar(
             },
         );
     }
+    let wrapper = node(
+        commands,
+        group,
+        Node {
+            display: Display::None,
+            ..default()
+        },
+    );
+    let button = crate::editor::ui::button(
+        commands,
+        wrapper,
+        font,
+        "Параллакс",
+        Action::ToggleImpostorParallax,
+        Look::Regular,
+    );
+    commands
+        .entity(wrapper)
+        .insert(ParallaxControl { button, scene });
     group
+}
+
+pub(super) fn register_impostor_preview(app: &mut App) {
+    app.add_systems(
+        Update,
+        impostor_preview.after(crate::editor::handle_actions),
+    );
+}
+
+fn impostor_preview(
+    mut actions: MessageReader<Action>,
+    editor: Res<Editor>,
+    scene: Res<crate::editor::Scene>,
+    viewer: Res<Viewer>,
+    mut preview: ResMut<crate::runtime::impostor::ParallaxPreview>,
+    depth: Query<Entity, With<crate::runtime::impostor::DepthImpostor>>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
+    mut controls: Query<(&ParallaxControl, &mut Node)>,
+    mut labels: Query<&mut Text>,
+) {
+    let scene_available = crate::editor::scene_shading::available(&editor)
+        && depth.iter().any(|entity| {
+            parents
+                .iter_ancestors(entity)
+                .any(|ancestor| scene.models.values().any(|(root, _)| *root == ancestor))
+        });
+    let model_available = editor.viewing_model.is_some()
+        && editor.viewing_model == viewer.model
+        && editor.viewing_image.is_none()
+        && editor.pending.is_none()
+        && !editor.browser_popup
+        && !editor.hdri_library_open
+        && viewer.root.is_some_and(|root| {
+            depth.iter().any(|entity| {
+                parents
+                    .iter_ancestors(entity)
+                    .any(|ancestor| ancestor == root)
+            })
+        });
+    for action in actions.read() {
+        if (scene_available || model_available) && matches!(action, Action::ToggleImpostorParallax)
+        {
+            preview.0 = !preview.0;
+        }
+    }
+    for (control, mut node) in &mut controls {
+        let available = if control.scene {
+            scene_available
+        } else {
+            model_available
+        };
+        let display = if available {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+        let label = if preview.0 {
+            "Параллакс: вкл."
+        } else {
+            "Параллакс: выкл."
+        };
+        for child in children.iter_descendants(control.button) {
+            if let Ok(mut text) = labels.get_mut(child)
+                && text.0 != label
+            {
+                text.0 = label.into();
+            }
+        }
+    }
 }
 
 pub(super) fn refresh(

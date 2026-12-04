@@ -1495,6 +1495,35 @@ fn game_export_uses_unsaved_document_changes_without_saving_the_source() {
 }
 
 #[test]
+fn model_image_reference_roundtrips_only_in_editdata() {
+    let (mut source, object) = fixture();
+    let path = source.path.clone();
+    source.save(std::slice::from_ref(&object), &[]).unwrap();
+    let mut document = Document::new(Glb::load(&path).unwrap(), vec![object]);
+    let before = document.snapshot();
+    let reference = "references/front.png";
+    document.image_reference = Some(reference.into());
+    document.checkpoint(before);
+    assert!(document.dirty());
+    document.undo();
+    assert_eq!(document.image_reference, None);
+    document.redo();
+    document.save().unwrap();
+
+    let game = Glb::parse(path.clone(), fs::read(&path).unwrap()).unwrap();
+    assert!(!game.json.to_string().contains(reference));
+    let mut reopened = Document::new(Glb::load(&path).unwrap(), document.objects);
+    assert_eq!(reopened.image_reference.as_deref(), Some(reference));
+    reopened.image_reference = None;
+    assert!(reopened.dirty());
+    reopened.save().unwrap();
+
+    let reopened = Document::new(Glb::load(&path).unwrap(), reopened.objects);
+    assert_eq!(reopened.image_reference, None);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 #[ignore = "uses an existing model chosen by BEVY_EDITOR_GAME_EXPORT_SOURCE and BEVY_EDITOR_GAME_EXPORT_DESTINATION"]
 fn game_export_audit_asset() {
     let input = PathBuf::from(std::env::var_os("BEVY_EDITOR_GAME_EXPORT_SOURCE").unwrap());

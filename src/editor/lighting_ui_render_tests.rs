@@ -1865,6 +1865,71 @@ fn gpu_lighting_menu_and_inspectors_fit_the_real_editor() {
 }
 
 #[test]
+#[ignore = "requires GPU adapter; drags a fog preset and edits it in the editor"]
+fn gpu_fog_preset_drop_inspector_and_undo() {
+    let fixture = crate::editor::scene_hierarchy::tests::fixture();
+    let preset = crate::FogPreset::default();
+    std::fs::write(fixture.root.join("Mist.fog"), preset.to_vec().unwrap()).unwrap();
+    let (mut app, window, _) = fixture_project(fixture.project.clone());
+    app.world_mut().write_message(Action::Drawer);
+    warm(&mut app, 25);
+
+    let card = labeled_rect(&mut app, "Выбрать файл Mist.fog").center();
+    let target = {
+        let world = app.world();
+        ui::scene_input_rect(
+            world.get::<Window>(window).unwrap(),
+            world.resource::<ui::DrawerMotion>(),
+            &world.resource::<Editor>().sidebar,
+        )
+        .center()
+    };
+    move_pointer(&mut app, window, card);
+    mouse(&mut app, window, ButtonState::Pressed);
+    move_pointer(&mut app, window, target);
+    warm(&mut app, 3);
+    assert!(app.world().resource::<ui::AssetDrag>().scene_cursor().is_some());
+    mouse(&mut app, window, ButtonState::Released);
+    warm(&mut app, 8);
+
+    let editor = app.world().resource::<Editor>();
+    let (key, original) = editor.selected_fog().unwrap_or_else(|| panic!("{}", editor.status));
+    assert_eq!(original, preset.settings);
+    let history = editor.undo.len();
+    app.world_mut().write_message(Action::Drawer);
+    warm(&mut app, 25);
+    drag_control(
+        &mut app,
+        window,
+        "Плотность",
+        Vec2::new(0.5, 0.5),
+        Vec2::new(0.8, 0.5),
+    );
+    let editor = app.world().resource::<Editor>();
+    let (_, edited) = editor.selected_fog().unwrap();
+    assert_ne!(edited.density, original.density);
+    assert_eq!(editor.undo.len(), history + 1);
+    app.world_mut().write_message(Action::Undo);
+    warm(&mut app, 4);
+    assert_eq!(
+        app.world().resource::<Editor>().selected_fog(),
+        Some((key, original))
+    );
+    app.world_mut().write_message(Action::Redo);
+    warm(&mut app, 4);
+    assert_eq!(
+        app.world().resource::<Editor>().selected_fog(),
+        Some((key, edited.clone()))
+    );
+
+    let editor = app.world().resource::<Editor>();
+    editor.edits.write(&fixture.root, "saved-fog.scene").unwrap();
+    let saved = crate::LevelEdits::<String>::read(&fixture.root, "saved-fog.scene").unwrap();
+    let graph = saved.hierarchy.unwrap();
+    assert_eq!(graph.fog_volumes().map(|(_, settings)| settings).collect::<Vec<_>>(), [edited]);
+}
+
+#[test]
 #[ignore = "requires GPU adapter; drags a PNG from the file manager onto a 3D scene"]
 fn gpu_scene_image_reference_drag_saves_a_textured_plane() {
     use crate::editor::scene_image_reference::ReferenceRoot;

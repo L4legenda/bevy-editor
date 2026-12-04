@@ -35,6 +35,8 @@ pub(in crate::editor) struct State {
     gesture: Option<Gesture>,
     hover: Option<usize>,
     blocked: bool,
+    /// How far the scene navigator is pushed left by the open transform panel (Blender N panel).
+    pub(in crate::editor) scene_shift: f32,
 }
 
 fn direction(index: usize) -> Vec3 {
@@ -48,8 +50,8 @@ fn projected(rotation: Quat, index: usize) -> Vec3 {
 
 const TOP: f32 = INSET + shading::TOOLBAR_HEIGHT + 6.0;
 
-pub(in crate::editor) fn rect(viewport: Rect) -> Rect {
-    let max = Vec2::new(viewport.max.x - INSET, viewport.min.y + TOP + SIZE);
+pub(in crate::editor) fn rect(viewport: Rect, shift: f32) -> Rect {
+    let max = Vec2::new(viewport.max.x - INSET - shift, viewport.min.y + TOP + SIZE);
     Rect::from_corners(max - Vec2::splat(SIZE), max)
 }
 
@@ -110,7 +112,11 @@ impl State {
             self.gesture = None;
             return false;
         };
-        let bounds = rect(frame.rect);
+        let shift = match frame.workspace {
+            Workspace::Scene(_) => self.scene_shift,
+            Workspace::Model(_) => 0.0,
+        };
+        let bounds = rect(frame.rect, shift);
         let inside = bounds.contains(cursor);
         let toolbar_corner = Vec2::new(frame.rect.max.x - INSET, frame.rect.min.y + INSET);
         let over_toolbar = matches!(frame.workspace, Workspace::Scene(_))
@@ -183,7 +189,7 @@ impl Plugin for NavigationGizmoPlugin {
 }
 
 fn setup(mut commands: Commands, interface: Res<Interface>) {
-    let scene_toolbar = shading::setup_toolbar(&mut commands, interface.viewport, true);
+    let scene_toolbar = shading::setup_toolbar(&mut commands, interface.viewport, &interface.font, true);
     commands
         .entity(scene_toolbar)
         .entry::<Node>()
@@ -306,7 +312,12 @@ fn refresh(
     }
     if let Ok(mut node) = nodes.get_mut(ui.root) {
         node.display = if shown { Display::Flex } else { Display::None };
-        node.right = px(INSET);
+        node.right = px(INSET
+            + if editor.viewing_model.is_none() {
+                state.scene_shift
+            } else {
+                0.0
+            });
         node.top = px(TOP);
         if editor.viewing_model.is_some()
             && let Ok(canvas) = model_canvas.single()

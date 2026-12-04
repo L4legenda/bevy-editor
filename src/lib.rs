@@ -6,6 +6,7 @@
 pub mod asset_paths;
 mod asset_registry;
 pub mod data;
+pub mod fog;
 pub mod hierarchy;
 pub mod lighting;
 pub mod runtime;
@@ -23,6 +24,7 @@ pub use asset_paths::AssetRedirectPlugin;
 pub use data::{
     BoxBounds, CameraPlacement, LevelEdits, NodeEdit, PlacedModel, Pose, SceneSettings,
 };
+pub use fog::{FogPreset, FogVolumeSettings, Footprint as FogFootprint};
 pub use lighting::{
     EnvironmentPreset, FogSettings, HdriAsset, HdriProvider, LightKind, LightPreset,
     LightingPreset, SceneLight, SceneLighting, ToneMap,

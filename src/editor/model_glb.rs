@@ -931,7 +931,7 @@ fn write_material(
     Ok(())
 }
 
-fn serialize_glb(root: &Value, mut bin: Vec<u8>, extra: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, String> {
+pub(in crate::editor) fn serialize_glb(root: &Value, mut bin: Vec<u8>, extra: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let mut json = serde_json::to_vec(root).map_err(|error| error.to_string())?;
     align(&mut json, b' ');
     align(&mut bin, 0);

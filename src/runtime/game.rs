@@ -162,6 +162,15 @@ impl Plugin for GameLevelPlugin {
         if !app.is_plugin_added::<super::FbxPlugin>() {
             app.add_plugins(super::FbxPlugin);
         }
+        if !app.is_plugin_added::<super::ImpostorPlugin>() {
+            app.add_plugins(super::ImpostorPlugin);
+        }
+        if !app.is_plugin_added::<super::FogVolumePlugin>() {
+            app.add_plugins(super::FogVolumePlugin);
+        }
+        if !app.is_plugin_added::<super::RenderPerformancePlugin>() {
+            app.add_plugins(super::RenderPerformancePlugin);
+        }
         app.insert_resource(self.0.clone())
             .init_resource::<GameLevelStatus>()
             .add_systems(Startup, setup_level)
@@ -245,6 +254,12 @@ fn setup_level(
     });
     let mut entity = commands.spawn((
         GameCamera,
+        super::ScalableGameCamera,
+        // Walking the camera through low fog parts it like a body would.
+        super::FogDisturber {
+            radius: 0.4,
+            strength: 0.8,
+        },
         Camera3d::default(),
         projection(camera, placement.lens),
         placement.pose.transform(),
@@ -256,6 +271,13 @@ fn setup_level(
         .as_ref()
         .map(|h| h.spawn(&mut commands))
         .unwrap_or_default();
+    if let Some(hierarchy) = &level.edits.hierarchy {
+        for (key, settings) in hierarchy.fog_volumes() {
+            commands
+                .entity(spatial[&key])
+                .insert(super::FogVolume(settings));
+        }
+    }
     for model in &level.edits.models {
         if crate::data::is_image_reference(&model.asset) {
             continue;

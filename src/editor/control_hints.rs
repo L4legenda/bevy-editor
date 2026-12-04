@@ -197,6 +197,7 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
         Action::BrowseClear => "Очистить поиск и показать содержимое текущей папки.".into(),
         Action::BrowserNewFolder => "Ctrl+Shift+N · Создать папку в выбранной папке файлового менеджера.".into(),
         Action::BrowserNewImage => "Создать PNG-изображение с белым фоном в выбранной папке.".into(),
+        Action::BrowserNewFog => "Создать пресет объёмного тумана (.fog). Перетащите его на сцену.".into(),
         Action::BrowserNewScene => "Создать пустую сцену в выбранной папке.".into(),
         Action::BrowserOpenEntry => "Открыть выбранный файл или папку.".into(),
         Action::BrowserRevealEntry => {
@@ -295,6 +296,7 @@ fn description(action: Action, editor: &Editor, browser: &Browser) -> Option<Str
         Action::BrowserRenameFile => "F2 · Переименовать выбранный файл. Расширение сохраняется, ссылки проекта обновляются.".into(),
         Action::ModelView(ModelViewAction::Edit(ModelEditAction::Menu)) =>
             "Выберите режим: объект, редактирование сетки, UV-развёртка или рисование. Tab возвращает к объекту.".into(),
+        Action::ModelView(ModelViewAction::BakeImpostor) => "Запечь 64 ракурса видимой модели в GLB и открыть предпросмотр.".into(),
         Action::ModelView(ModelViewAction::Paint(action)) => action.hint().into(),
         Action::ModelView(ModelViewAction::Uv(action)) => {
             use super::model_viewer::editing::uv::UvAction;

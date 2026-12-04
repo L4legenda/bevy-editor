@@ -16,8 +16,7 @@ mod primitive_dialog;
 mod primitive_preview;
 #[path = "browser_rename.rs"]
 mod rename;
-#[path = "browser_scene.rs"]
-mod scene_creation;
+use crate::editor::browser_scene as scene_creation;
 use crate::editor::{
     browser_files,
     model_import_mesh::AutoUnwrap,
@@ -341,7 +340,7 @@ pub(in crate::editor) struct ContextUi {
     menu: Entity,
     menu_title: Entity,
     new_folder: Entity,
-    creation: [Entity; 6],
+    creation: [Entity; 7],
     open: Entity,
     instance: Entity,
     open_icon: Entity,
@@ -577,6 +576,24 @@ pub(super) fn setup(commands: &mut Commands, root: Entity, font_handle: &Handle<
         });
     let icon = icons::themed(commands, new_image, icons::Glyph::Image, 16.0);
     commands.entity(new_image).insert_children(0, &[icon]);
+    let new_fog = button(
+        commands,
+        menu,
+        font_handle,
+        "Создать туман",
+        Action::BrowserNewFog,
+        Look::Regular,
+    );
+    commands
+        .entity(new_fog)
+        .entry::<Node>()
+        .and_modify(|mut node| {
+            node.width = percent(100);
+            node.height = px(34);
+            node.border = UiRect::all(px(0));
+        });
+    let icon = icons::themed(commands, new_fog, icons::Glyph::Fog, 16.0);
+    commands.entity(new_fog).insert_children(0, &[icon]);
     let import = button(commands, menu, font_handle, "Импорт для рисования…", Action::BrowserImportModel, Look::Regular);
     commands.entity(import).entry::<Node>().and_modify(|mut node| {
         node.width = percent(100);
@@ -819,6 +836,7 @@ pub(super) fn setup(commands: &mut Commands, root: Entity, font_handle: &Handle<
             new_folder,
             new_scene,
             new_image,
+            new_fog,
             import,
             dialogues.trigger,
             primitives.trigger,
@@ -1669,6 +1687,28 @@ pub(in crate::editor) fn update(
             Action::Narrative(NarrativeAction::Create(_)) => {
                 context.phase = Phase::Closed;
                 context.error.clear();
+            }
+            Action::BrowserNewFog if allowed => {
+                context.phase = Phase::Closed;
+                context.error.clear();
+                let parent = browser.folders[browser.current].path.clone();
+                match crate::editor::fog_volume::create_preset(
+                    &editor.root,
+                    &parent,
+                    "Туман",
+                    &crate::FogPreset::default(),
+                ) {
+                    Ok(path) => {
+                        browser.refresh(&mut editor.project);
+                        previews.extend(editor.project.catalog.len());
+                        browser_ui.selected = browser.files.iter().position(|f| f.path == path);
+                        editor.status = format!(
+                            "Создан туман · {} · перетащите его на сцену",
+                            path.display()
+                        );
+                    }
+                    Err(error) => editor.status = format!("Не удалось создать туман · {error}"),
+                }
             }
             Action::BrowserCancelPopup => {
                 context.phase = Phase::Closed;

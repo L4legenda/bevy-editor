@@ -45,7 +45,7 @@ fn navigation_gizmo_click_flips_an_aligned_axis_and_drag_captures_release_outsid
     let mut state = State::default();
     let mut mouse = ButtonInput::default();
     let keys = ButtonInput::default();
-    let center = rect(frame.rect).center();
+    let center = rect(frame.rect, 0.0).center();
     let toolbar = frame.rect.min + Vec2::new(frame.rect.width() - INSET - 15.0, INSET + 15.0);
     window.set_cursor_position(Some(toolbar));
     assert!(!state.drive(&mut frame, &window, &mouse, &keys, true));

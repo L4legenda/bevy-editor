@@ -157,6 +157,7 @@ impl PartialEq for Object {
 }
 #[derive(Clone, Debug)]
 pub(super) struct Snapshot {
+    pub image_reference: Option<String>,
     pub paint_set: Option<usize>,
     pub mesh_replacement: bool,
     pub bake_settings: super::model_bake_settings::Settings,
@@ -225,6 +226,12 @@ pub(in crate::editor) enum Operation {
 
 pub(super) const PREVIEW_SHADER_EXTRA: &str = "bevy_editor_preview_shader";
 pub(super) const PAINT_SET_EXTRA: &str = "bevy_editor_active_paint_set";
+pub(super) const IMAGE_REFERENCE_EXTRA: &str = "bevy_editor_model_image_reference";
+
+fn read_image_reference(root: &serde_json::Value) -> Option<&str> {
+    root["extras"][IMAGE_REFERENCE_EXTRA].as_str()
+}
+
 pub(super) const MODEL_CAMERA_EXTRA: &str = "bevy_editor_model_camera";
 pub(super) const PAINT_PREVIEW_EXTRA: &str = "bevy_editor_paint_preview";
 pub(super) const PAINT_UV_EXTRA: &str = "bevy_editor_paint_uv";
@@ -334,6 +341,7 @@ pub(super) struct Document {
     pub preview_shader: Option<Arc<serde_json::Value>>,
     pub paint_set: Option<usize>,
     pub model_camera: Option<ModelCamera>,
+    pub image_reference: Option<String>,
     pub paint_preview: PaintPreview,
     pub paint_uv: PaintUv,
     pub paint_post: Option<DocumentPost>,
@@ -374,6 +382,7 @@ impl Document {
         let paint_set = source.json["extras"][PAINT_SET_EXTRA].as_u64()
             .and_then(|index| usize::try_from(index).ok());
         let model_camera = ModelCamera::read(&source.json);
+        let image_reference = read_image_reference(&source.json).map(str::to_owned);
         let paint_preview = PaintPreview::read(&source.json);
         let paint_uv = PaintUv::read(&source.json);
         let paint_post = read_paint_post(&source.json);
@@ -392,6 +401,7 @@ impl Document {
             preview_shader,
             paint_set,
             model_camera,
+            image_reference,
             paint_preview,
             paint_uv,
             paint_post,
@@ -437,6 +447,7 @@ impl Document {
     pub fn dirty(&self) -> bool {
         self.paint_pending || self.objects != self.saved || self.custom_bakes != self.saved_custom_bakes
             || self.bake_settings != self.saved_bake_settings
+            || self.image_reference.as_deref() != read_image_reference(&self.source.json)
             || self.preview_shader_dirty()
             || self.paint_preview != PaintPreview::read(&self.source.json)
             || self.paint_uv != PaintUv::read(&self.source.json)
@@ -483,6 +494,11 @@ impl Document {
         }
         if let Some(set) = self.writable_paint_set() {
             source.json["extras"][PAINT_SET_EXTRA] = serde_json::json!(set);
+        }
+        if let Some(reference) = &self.image_reference {
+            source.json["extras"][IMAGE_REFERENCE_EXTRA] = serde_json::json!(reference);
+        } else if let Some(extras) = source.json["extras"].as_object_mut() {
+            extras.remove(IMAGE_REFERENCE_EXTRA);
         }
         if let Some(camera) = self.model_camera.filter(|camera| camera.valid()) {
             source.json["extras"][MODEL_CAMERA_EXTRA] = serde_json::json!(camera);
@@ -559,6 +575,7 @@ impl Document {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            image_reference: self.image_reference.clone(),
             paint_set: self.paint_set,
             mesh_replacement: false,
             bake_settings: self.bake_settings.clone(),
@@ -573,6 +590,7 @@ impl Document {
         }
     }
     pub fn restore(&mut self, state: Snapshot) {
+        self.image_reference = state.image_reference;
         if state.mesh_replacement {
             self.paint_set = state.paint_set;
         }
@@ -589,7 +607,8 @@ impl Document {
         self.ui_revision += 1;
     }
     pub fn checkpoint(&mut self, before: Snapshot) {
-        if before.objects == self.objects && before.custom_bakes == self.custom_bakes
+        if before.image_reference == self.image_reference
+            && before.objects == self.objects && before.custom_bakes == self.custom_bakes
             && before.bake_settings == self.bake_settings
             && (Arc::ptr_eq(&before.cage_edits, &self.cage_edits)
                 || before.cage_edits == self.cage_edits)

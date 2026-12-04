@@ -10,6 +10,7 @@ pub(super) mod tests;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HierarchyAction {
     AddFolder,
+    AddFog,
     Fold(u32),
     PickParent,
     ToRoot,
@@ -32,7 +33,7 @@ pub(super) fn available(editor: &Editor, action: HierarchyAction) -> bool {
         .and_then(|s| editor.hierarchy_key(s))
         .and_then(|k| editor.edits.hierarchy.as_ref()?.node(k));
     match action {
-        HierarchyAction::AddFolder => true,
+        HierarchyAction::AddFolder | HierarchyAction::AddFog => true,
         HierarchyAction::Fold(key) => editor
             .edits
             .hierarchy
@@ -611,6 +612,9 @@ impl Editor {
                     false
                 }
             }
+            HierarchyAction::AddFog => self
+                .place_fog("Туман", &crate::FogPreset::default(), self.pivot)
+                .is_some(),
             HierarchyAction::PickParent => {
                 self.tool = Tool::Universal;
                 self.hierarchy_parenting = key.map(|key| (self.room, key));
@@ -661,6 +665,29 @@ impl Editor {
         } else if before.hierarchy.is_none() {
             self.edits = before;
             self.sync_hierarchy_metadata();
+        }
+    }
+}
+
+/// Fog nodes carry a live volume on their spatial entity; its scale is the box.
+fn sync_fog(world: &mut World, entity: Entity, settings: Option<crate::FogVolumeSettings>) {
+    let current = world.get::<crate::runtime::FogVolume>(entity).map(|f| &f.0);
+    if current == settings.as_ref() {
+        return;
+    }
+    let mut entity = world.entity_mut(entity);
+    match settings {
+        Some(settings) => {
+            entity.insert((
+                crate::runtime::FogVolume(settings),
+                bevy::camera::visibility::RenderLayers::layer(0),
+            ));
+        }
+        None => {
+            entity.remove::<(
+                crate::runtime::FogVolume,
+                bevy::camera::visibility::RenderLayers,
+            )>();
         }
     }
 }
@@ -744,6 +771,7 @@ pub(super) fn sync(world: &mut World) {
                     .get_mut::<Transform>(entity)
                     .unwrap()
                     .set_if_neq(node.local().transform());
+                sync_fog(world, entity, graph.fog_volume(node.key));
             }
         }
         if topology_changed {

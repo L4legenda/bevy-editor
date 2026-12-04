@@ -862,6 +862,8 @@ fn file_icon(
         Some(icons::Glyph::CharacterFile)
     } else if extension.eq_ignore_ascii_case("dialog") {
         Some(icons::Glyph::DialogueFile)
+    } else if extension.eq_ignore_ascii_case(crate::fog::FOG_EXTENSION) {
+        Some(icons::Glyph::Fog)
     } else {
         None
     };

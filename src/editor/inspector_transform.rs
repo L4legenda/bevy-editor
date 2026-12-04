@@ -3,8 +3,9 @@ use super::*;
 use crate::editor::euler_degrees;
 use icons::Glyph;
 
-const TAB_WIDTH: f32 = 30.0;
-const INSET: f32 = 44.0;
+const TAB_WIDTH: f32 = 14.0;
+const TAB_HEIGHT: f32 = 28.0;
+const INSET: f32 = TAB_WIDTH + 6.0;
 const WIDTH: f32 = 284.0;
 
 #[derive(Component)]
@@ -57,11 +58,15 @@ fn setup_panel(commands: &mut Commands, viewport: Entity) -> Entity {
             display: Display::None,
             position_type: PositionType::Absolute,
             width: px(TAB_WIDTH),
-            height: px(32),
-            right: px(8),
+            height: px(TAB_HEIGHT),
+            right: px(0),
             justify_content: JustifyContent::Center,
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(6)),
+            // Blender-style edge tab: flush with the right edge, rounded on the open side only.
+            border: UiRect {
+                right: px(0),
+                ..UiRect::all(px(1))
+            },
+            border_radius: BorderRadius::left(px(5)),
             ..row(0.0)
         },
     );
@@ -70,7 +75,7 @@ fn setup_panel(commands: &mut Commands, viewport: Entity) -> Entity {
         ZIndex(42),
         AccessibleLabel("Панель трансформации · N".into()),
     ));
-    let arrow = icons::themed(commands, tab, Glyph::ChevronLeft, 15.0);
+    let arrow = icons::themed(commands, tab, Glyph::ChevronLeft, 11.0);
     let reveal = node(
         commands,
         viewport,
@@ -120,6 +125,7 @@ pub(in crate::editor) fn refresh_panel(
     mut focus: ResMut<InputFocus>,
     time: Res<Time>,
     mut redraw: MessageWriter<bevy::window::RequestRedraw>,
+    mut gizmo: Option<ResMut<navigation_gizmo::State>>,
     mut commands: Commands,
 ) {
     let available = panel_available(&editor);
@@ -148,8 +154,12 @@ pub(in crate::editor) fn refresh_panel(
     }
     let rect = viewport_rect(&window, &editor.sidebar);
     let height = (rect.height() - drawer.visible_height).max(0.0);
-    let axes = navigation_gizmo::rect(rect);
-    let top = (axes.max.y - rect.min.y + 8.0).min((height - 48.0).max(8.0));
+    let axes = navigation_gizmo::rect(rect, 0.0);
+    // Like Blender's N panel: open level with the top of the navigator, pushing it aside.
+    let top = (axes.min.y - rect.min.y).min((height - 48.0).max(8.0));
+    // Like Blender, the tab sits beside the navigation gizmo, level with its upper part.
+    let tab_top = (axes.min.y - rect.min.y + axes.height() * 0.3 - TAB_HEIGHT * 0.5)
+        .min((height - TAB_HEIGHT).max(0.0));
     let height = (height - top - 8.0).max(0.0);
     let available = available && height >= 32.0;
     let open = available && panel.open;
@@ -165,8 +175,22 @@ pub(in crate::editor) fn refresh_panel(
     }
     let width = (rect.width() - INSET - 8.0).clamp(0.0, WIDTH);
     let t = panel.progress;
-    let revealed = width * t * t * (3.0 - 2.0 * t);
-    for (entity, visible) in [(panel.tab, available), (panel.reveal, revealed > 0.0)] {
+    let eased = t * t * (3.0 - 2.0 * t);
+    let revealed = width * eased;
+    if let Some(gizmo) = gizmo.as_deref_mut() {
+        let shift = if revealed > 0.0 {
+            revealed + (INSET + 8.0 - navigation_gizmo::INSET) * eased
+        } else {
+            0.0
+        };
+        if gizmo.scene_shift != shift {
+            gizmo.scene_shift = shift;
+        }
+    }
+    for (entity, visible, top) in [
+        (panel.tab, available, tab_top),
+        (panel.reveal, revealed > 0.0, top),
+    ] {
         if let Ok(mut node) = nodes.get_mut(entity) {
             let display = if visible {
                 Display::Flex

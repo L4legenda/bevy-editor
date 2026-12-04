@@ -47,6 +47,7 @@ pub(in crate::editor) struct Ui {
     menu: Entity,
     add: Entity,
     add_controls: Entity,
+    bake_impostor: Entity,
     materials: Entity,
     material_stamp: Option<(usize, Vec<(usize, usize, bevy::asset::AssetId<StandardMaterial>)>)>,
     list: Option<Entity>,
@@ -350,6 +351,14 @@ pub(in crate::editor::ui::model_viewer) fn setup(
     for kind in Primitive::ALL {
         control(&mut commands, add, &interface.font, kind.label(), EditAction::PrimitiveDialog(kind));
     }
+    let bake_impostor = crate::editor::ui::button(
+        &mut commands,
+        toolbar,
+        &interface.font,
+        "Запечь импостор",
+        Action::ModelView(ModelViewAction::BakeImpostor),
+        Look::Regular,
+    );
     let bevel_panel = node(
         &mut commands,
         interface.inspector,
@@ -843,6 +852,7 @@ pub(in crate::editor::ui::model_viewer) fn setup(
         menu,
         add,
         add_controls,
+        bake_impostor,
         materials,
         material_stamp: None,
         list: None,
@@ -1092,10 +1102,12 @@ pub(in crate::editor) fn fields(
     }
 }
 
-pub(in crate::editor) fn refresh(
+pub(in crate::editor::ui::model_viewer) fn refresh(
     mut commands: Commands,
     editor: Res<Editor>,
     state: Res<State>,
+    viewer: Res<Viewer>,
+    impostors: Query<(), With<PreviewImpostor>>,
     interface: Res<Interface>,
     mut ui: ResMut<Ui>,
     focus: Res<InputFocus>,
@@ -1107,7 +1119,8 @@ pub(in crate::editor) fn refresh(
 ) {
     let showing = editor.viewing_model.is_some()
         && editor.viewing_image.is_none()
-        && editor.pending.is_none();
+        && editor.pending.is_none()
+        && viewer.root.is_none_or(|root| !impostors.contains(root));
     let index = editor.viewing_model;
     let doc = index.and_then(|i| state.documents.get(&i));
     let editing = doc.is_some_and(|d| d.mode == Mode::Edit);
@@ -1123,6 +1136,7 @@ pub(in crate::editor) fn refresh(
         (ui.toolbar, showing),
         (ui.menu, showing && state.menu),
         (ui.add_controls, showing && doc.is_some_and(|doc| matches!(doc.mode, Mode::Object | Mode::Edit))),
+        (ui.bake_impostor, showing && state.mode(index) == Mode::Object),
         (ui.add, showing && state.add_menu),
     ] {
         if let Ok(mut node) = nodes.get_mut(entity) {

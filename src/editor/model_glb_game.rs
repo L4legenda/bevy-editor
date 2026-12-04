@@ -11,6 +11,7 @@ const EDITOR_EXTRAS: &[&str] = &[
     "bevy_editor_cage_paint",
     "bevy_editor_id_colors",
     "bevy_editor_model_camera",
+    super::super::IMAGE_REFERENCE_EXTRA,
     "bevy_editor_paint",
     "bevy_editor_paint_post",
     "bevy_editor_paint_preview",

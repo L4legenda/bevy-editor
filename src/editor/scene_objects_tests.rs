@@ -191,6 +191,7 @@ fn scene_objects_renamed_instances_duplicate_independently_and_old_documents_sti
 mod gpu {
     use super::*;
     use crate::editor::{
+        scene_hierarchy::HierarchyAction,
         selection_outline::render_tests::{capture_when, frame},
         tests::lighting_ui_render,
     };
@@ -380,8 +381,8 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires GPU; moves a nested instance through the outliner context menu"]
-    fn gpu_scene_objects_hierarchy_commands_live_in_tree_menu() {
+    #[ignore = "requires GPU; checks the nested instance context menu and folder creation"]
+    fn gpu_nested_scene_object_menu_only_shows_object_commands() {
         let files = crate::editor::scene_hierarchy::tests::fixture();
         let (mut app, window, _) = lighting_ui_render::fixture_project(files.project.clone());
         let key = {
@@ -414,36 +415,23 @@ mod gpu {
         control_point(&mut app, |action| {
             matches!(action, Action::Hierarchy(HierarchyAction::OpenSource))
         });
-        let point = control_point(&mut app, |action| {
-            matches!(
-                action,
-                Action::SceneObject(ObjectAction::Hierarchy(HierarchyAction::ToRoot))
-            )
-        });
-        click(&mut app, window, point, MouseButton::Left);
-        let editor = app.world().resource::<Editor>();
-        assert!(
-            editor
-                .edits
-                .hierarchy
-                .as_ref()
-                .unwrap()
-                .parent(key)
-                .is_none()
-        );
-        assert!(!editor.scene_object_popup);
-        app.world_mut().write_message(Action::Undo);
+        let menu = app.world().resource::<ObjectUi>().menu;
+        let world = app.world();
+        let entries = world.get::<Children>(menu).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|entry| {
+            world.get::<Control>(entry).is_some_and(|control| {
+                matches!(
+                    control.action,
+                    Action::SceneObject(
+                        ObjectAction::EditName | ObjectAction::Duplicate | ObjectAction::Remove
+                    )
+                )
+            })
+        }));
+        app.world_mut()
+            .write_message(Action::SceneObject(ObjectAction::Cancel));
         warm(&mut app, 4);
-        let editor = app.world().resource::<Editor>();
-        assert!(
-            editor
-                .edits
-                .hierarchy
-                .as_ref()
-                .unwrap()
-                .parent(key)
-                .is_some()
-        );
 
         let point = control_point(&mut app, |action| matches!(action, Action::SceneAddMenu));
         click(&mut app, window, point, MouseButton::Left);

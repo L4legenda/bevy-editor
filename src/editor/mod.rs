@@ -3,9 +3,11 @@ mod asset_monitor;
 mod asset_placement;
 mod browser;
 mod browser_files;
+mod browser_scene;
 mod dialogue;
 mod documents;
 mod file_moves;
+mod fog_volume;
 mod generation;
 mod generation_backend;
 mod generation_model;
@@ -124,6 +126,7 @@ enum Field {
     Lens,
     Light(lighting::LightField),
     Environment(lighting::EnvironmentField),
+    Fog(fog_volume::FogField),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +154,7 @@ enum Action {
     SceneObject(ui::SceneObjectAction),
     Lighting(lighting::LightingAction),
     SceneShading(ui::model_viewer::shading::Mode),
+    ToggleImpostorParallax,
     EnvironmentLibrary(ui::environment_library::Command),
     HdriLibrary(ui::HdriAction),
     UseDownloadedHdri(usize),
@@ -175,6 +179,7 @@ enum Action {
     BrowserNewFolder,
     BrowserCreateFolder,
     BrowserNewImage,
+    BrowserNewFog,
     BrowserCreateImage,
     BrowserNewScene,
     BrowserImportModel,
@@ -201,6 +206,7 @@ enum Action {
     ImageEdit(ui::ImageEditAction),
     MoveAsset(browser::Entry, usize),
     DropAsset(browser::Entry, Vec2),
+    DropModelImageReference { file: usize, scan_revision: u64, model: usize },
     DropModelReference {
         entry: browser::Entry,
         scan_revision: u64,
@@ -409,6 +415,7 @@ impl Editor {
                 | Action::ViewModel(_)
                 | Action::CloseModelTab(_)
                 | Action::ModelView(_)
+                | Action::ToggleImpostorParallax
                 | Action::EnvironmentLibrary(_)
                 | Action::ToggleSceneTree
                 | Action::Inspector(_)
@@ -430,6 +437,7 @@ impl Editor {
                 | Action::ImageView(_)
                 | Action::BrowserNewFolder
                 | Action::BrowserNewImage
+                | Action::BrowserNewFog
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel
@@ -650,7 +658,7 @@ impl Editor {
     }
 
     fn field_allowed(&self, target: Selection, field: Field) -> bool {
-        if matches!(field, Field::Light(_) | Field::Environment(_)) {
+        if matches!(field, Field::Light(_) | Field::Environment(_) | Field::Fog(_)) {
             return self.lighting_field_allowed(target, field);
         }
         if let Selection::Light(id) = target {
@@ -675,7 +683,7 @@ impl Editor {
                 Field::Rotation(axis) => policy.rotation[axis],
                 Field::Scale(axis) => policy.scale[axis],
                 Field::Lens => false,
-                Field::Light(_) | Field::Environment(_) => false,
+                Field::Light(_) | Field::Environment(_) | Field::Fog(_) => false,
             };
         }
         !matches!(field, Field::Lens)
@@ -971,7 +979,7 @@ impl Editor {
     }
 
     fn field_value(&self, target: Selection, field: Field) -> Option<f32> {
-        if matches!(field, Field::Light(_) | Field::Environment(_)) {
+        if matches!(field, Field::Light(_) | Field::Environment(_) | Field::Fog(_)) {
             return self.lighting_value(target, field);
         }
         let pose = self.inspector_pose(target)?;
@@ -983,7 +991,7 @@ impl Editor {
                 Selection::Camera(shot) => Some(self.camera(shot).lens),
                 _ => None,
             },
-            Field::Light(_) | Field::Environment(_) => None,
+            Field::Light(_) | Field::Environment(_) | Field::Fog(_) => None,
         }
     }
 
@@ -992,7 +1000,7 @@ impl Editor {
         if !value.is_finite() || !self.field_allowed(target, field) {
             return;
         }
-        if matches!(field, Field::Light(_) | Field::Environment(_)) {
+        if matches!(field, Field::Light(_) | Field::Environment(_) | Field::Fog(_)) {
             self.set_lighting_field(field, value);
             return;
         }
@@ -1106,6 +1114,12 @@ impl Plugin for EditorPlugin {
         }
         if !app.is_plugin_added::<crate::runtime::FbxPlugin>() {
             app.add_plugins(crate::runtime::FbxPlugin);
+        }
+        if !app.is_plugin_added::<crate::runtime::ImpostorPlugin>() {
+            app.add_plugins(crate::runtime::ImpostorPlugin);
+        }
+        if !app.is_plugin_added::<crate::runtime::FogVolumePlugin>() {
+            app.add_plugins(crate::runtime::FogVolumePlugin);
         }
         app.add_plugins((
             TabNavigationPlugin,
@@ -1824,9 +1838,11 @@ fn handle_actions(
             Action::Narrative(_)
                 | Action::MoveAsset(_, _)
                 | Action::SceneShading(_)
+                | Action::ToggleImpostorParallax
                 | Action::HdriLibrary(_)
                 | Action::DropAsset(_, _)
                 | Action::DropModelReference { .. }
+                | Action::DropModelImageReference { .. }
                 | Action::BrowserInstanceScene
                 | Action::Browse(_)
                 | Action::BrowseBack
@@ -1838,6 +1854,7 @@ fn handle_actions(
                 | Action::BrowseFile(_)
                 | Action::BrowserNewFolder
                 | Action::BrowserNewImage
+                | Action::BrowserNewFog
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel

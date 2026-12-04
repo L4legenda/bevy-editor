@@ -186,6 +186,7 @@ impl Editor {
             (Selection::Environment, Field::Environment(field)) => {
                 Some(environment_number(self.environment(), field))
             }
+            (_, Field::Fog(field)) => self.fog_value(target, field),
             _ => None,
         }
     }
@@ -223,6 +224,11 @@ impl Editor {
                 }
                 _ => true,
             },
+            (Selection::Node(key), Field::Fog(_)) => self
+                .edits
+                .hierarchy
+                .as_ref()
+                .is_some_and(|h| h.fog_volume(key).is_some()),
             _ => false,
         }
     }
@@ -271,6 +277,7 @@ impl Editor {
                     _ => "Значение окружения вне допустимого диапазона",
                 })
             }
+            (_, Field::Fog(field)) => self.validate_fog_field(field, value),
             _ => Err("Параметр освещения не найден"),
         }
     }
@@ -291,6 +298,7 @@ impl Editor {
                 set_environment_number(&mut environment, field, value);
                 self.edits.lighting = Some(environment);
             }
+            (_, Field::Fog(field)) => self.set_fog_field(field, value),
             _ => {}
         }
     }

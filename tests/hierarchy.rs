@@ -607,3 +607,34 @@ fn scene_hierarchy_camera_reset_under_scaled_parent_restores_exact_source() {
     .unwrap();
     assert_eq!(h.source(), &source);
 }
+
+#[test]
+fn fog_volume_round_trips_with_its_box_and_settings() {
+    let (files, edits) = setup();
+    let mut graph = (**edits.hierarchy.as_ref().unwrap()).clone();
+    let pose = Pose::from(
+        Transform::from_xyz(2.0, 1.0, -4.0).with_scale(Vec3::new(12.0, 3.0, 8.0)),
+    );
+    let mut settings = bevy_editor::FogVolumeSettings::default();
+    let fog = graph.add_fog_volume(None, "Туман", pose, &settings).unwrap();
+    assert_eq!(graph.fog_volume(fog), Some(settings.clone()));
+    settings.density = 0.7;
+    settings.wind = [-1.0, 0.25];
+    graph.set_fog_volume(fog, &settings).unwrap();
+    let mut broken = settings.clone();
+    broken.resolution = 0;
+    assert!(graph.set_fog_volume(fog, &broken).is_err());
+    let room = graph.by_id("room").unwrap().key;
+    assert!(graph.set_fog_volume(room, &settings).is_err());
+    let id = graph.node(fog).unwrap().entity.id.clone();
+
+    let edits: LevelEdits = graph.clone().project().unwrap();
+    edits.write(&files.0, "room.scene").unwrap();
+    let loaded = LevelEdits::<String>::read(&files.0, "room.scene").unwrap();
+    let graph = loaded.hierarchy.as_ref().unwrap();
+    let node = graph.by_id(&id).unwrap();
+    assert_eq!(graph.fog_volume(node.key), Some(settings.clone()));
+    let box_size = node.pose().transform().scale;
+    assert!(box_size.abs_diff_eq(Vec3::new(12.0, 3.0, 8.0), 1e-5));
+    assert_eq!(graph.fog_volumes().count(), 1);
+}

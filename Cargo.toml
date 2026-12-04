@@ -150,3 +150,7 @@ hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "6e03f65b
 opt-level = 1
 debug = 0
 incremental = true
+
+[[example]]
+name = "fog_volume"
+required-features = ["game"]

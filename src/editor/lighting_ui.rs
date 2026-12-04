@@ -114,6 +114,7 @@ pub(crate) enum VisibleWhen {
     Temperature,
     Fog,
     Directional,
+    FogVolume,
 }
 
 #[derive(Clone, Copy, Component)]
@@ -157,6 +158,7 @@ pub(crate) enum Swatch {
     Light,
     Ambient,
     Fog,
+    FogVolume,
 }
 
 fn help(commands: &mut Commands, button: Entity, label: &'static str) {
@@ -229,6 +231,81 @@ fn section(commands: &mut Commands, parent: Entity, font: &Handle<Font>, title: 
         },
     );
     text(commands, line, font, title, 10.0, MUTED);
+}
+
+fn fog_volume_panel(
+    commands: &mut Commands,
+    panel: Entity,
+    font_handle: &Handle<Font>,
+    images: &mut Assets<Image>,
+) {
+    use crate::editor::fog_volume::FogField as F;
+    let scope = pane(commands, panel, VisibleWhen::FogVolume);
+    let rows = |commands: &mut Commands, body, fields: &[(&str, F, &str)]| {
+        for &(label, field, unit) in fields {
+            scalar(commands, body, font_handle, label, Field::Fog(field), unit);
+        }
+    };
+    let look = inspector::section(
+        commands,
+        scope,
+        font_handle,
+        "Туман",
+        "fog volume туман объёмный",
+        true,
+    )
+    .body;
+    color_editor(commands, look, font_handle, Swatch::FogVolume, images);
+    rows(
+        commands,
+        look,
+        &[
+            ("Плотность", F::Density, "1/м"),
+            ("Высота слоя", F::Height, "× бокс"),
+            ("Мягкость верха", F::Softness, "× бокс"),
+            ("Размер клубов", F::NoiseScale, "м"),
+            ("Детализация", F::Detail, ""),
+            ("Направленность света", F::Anisotropy, ""),
+            ("Фоновый свет", F::Ambient, "×"),
+        ],
+    );
+    let motion = inspector::section(
+        commands,
+        scope,
+        font_handle,
+        "Движение тумана",
+        "fog wind regrow swirl ветер",
+        true,
+    )
+    .body;
+    rows(
+        commands,
+        motion,
+        &[
+            ("Ветер X", F::WindX, "м/с"),
+            ("Ветер Z", F::WindZ, "м/с"),
+            ("Восстановление", F::Regrow, "с"),
+            ("Затухание вихрей", F::Damping, "с"),
+            ("Завихрённость", F::Swirl, ""),
+        ],
+    );
+    let quality = inspector::section(
+        commands,
+        scope,
+        font_handle,
+        "Качество тумана",
+        "fog quality resolution steps качество",
+        false,
+    )
+    .body;
+    rows(
+        commands,
+        quality,
+        &[
+            ("Сетка симуляции", F::Resolution, "клеток"),
+            ("Шаги луча", F::Steps, ""),
+        ],
+    );
 }
 
 fn pane(commands: &mut Commands, parent: Entity, condition: VisibleWhen) -> Entity {
@@ -391,6 +468,11 @@ pub(crate) fn setup(
         Action::Hierarchy(HierarchyAction::AddFolder),
     );
     let light_choice = choice("Свет", icons::Glyph::Lightbulb, Action::LightMenu);
+    choice(
+        "Туман",
+        icons::Glyph::Fog,
+        Action::Hierarchy(HierarchyAction::AddFog),
+    );
     let menu = surface(
         commands,
         root,
@@ -540,6 +622,7 @@ pub(crate) fn setup(
             ..column(6.0)
         },
     );
+    fog_volume_panel(commands, panel, font_handle, images);
     let light_scope = pane(commands, panel, VisibleWhen::Light);
     let light = inspector::section(
         commands,
@@ -1170,7 +1253,7 @@ pub(crate) fn edit_name(
                 ui.open_menu = (ui.open_menu != Some(AddMenu::Lights)).then_some(AddMenu::Lights);
             }
             Action::Lighting(LightingAction::Add(_) | LightingAction::ApplyPreset(_))
-            | Action::Hierarchy(HierarchyAction::AddFolder)
+            | Action::Hierarchy(HierarchyAction::AddFolder | HierarchyAction::AddFog)
             | Action::Select(Selection::Environment)
             | Action::Open(_)
             | Action::CloseTab(_) => {
@@ -1323,10 +1406,11 @@ pub(crate) fn refresh(
     let environment_selected =
         editor.has_scene() && editor.selection == Some(Selection::Environment);
     let environment = editor.environment();
+    let fog_volume = editor.has_scene().then(|| editor.selected_fog()).flatten();
     let show = editor.has_scene()
         && !editor.multiple_selected()
         && editor.viewing_model.is_none()
-        && (light.is_some() || environment_selected);
+        && (light.is_some() || environment_selected || fog_volume.is_some());
     if let Ok(mut panel) = nodes.get_mut(ui.inspector) {
         panel.display = if show { Display::Flex } else { Display::None };
     }
@@ -1369,6 +1453,7 @@ pub(crate) fn refresh(
             VisibleWhen::Directional => {
                 light.is_some_and(|light| light.kind == LightKind::Directional)
             }
+            VisibleWhen::FogVolume => fog_volume.is_some(),
         };
         if let Ok(mut node) = nodes.get_mut(entity) {
             node.display = if visible {
@@ -1489,6 +1574,7 @@ pub(crate) fn refresh(
                 Swatch::Light => light.map_or([1.0; 3], |light| light.resolved_rgb()),
                 Swatch::Ambient => environment.ambient_color,
                 Swatch::Fog => environment.fog.as_ref().map_or([0.5; 3], |fog| fog.color),
+                Swatch::FogVolume => fog_volume.as_ref().map_or([0.8; 3], |(_, fog)| fog.color),
             };
             color.set_if_neq(BackgroundColor(Color::srgb(rgb[0], rgb[1], rgb[2])));
         }

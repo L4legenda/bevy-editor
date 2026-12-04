@@ -865,7 +865,7 @@ pub(in crate::editor) fn setup(
     commands.entity(model_pose).insert((CanvasControl, AccessibleLabel("Поза".into())));
     icons::themed(commands, model_pose, icons::Glyph::Pose, 18.0);
     let pose_bar = pose_bar(commands, canvas, font_handle);
-    super::animation::setup(commands, canvas, font_handle);
+    super::animation::setup(commands, toolbar, canvas, font_handle);
     let raster_tools = node(commands, tools, column(6.0));
     super::selection_ui::setup(commands, raster_tools, toolbar, canvas, root, font_handle);
     let paint_group = node(

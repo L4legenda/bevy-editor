@@ -5,8 +5,8 @@ use bevy::window::RequestRedraw;
 use photocraft_doc::{DocId, LayerId};
 
 const TOP: f32 = 10.0;
-const TAB_WIDTH: f32 = 30.0;
-const PANEL_INSET: f32 = TAB_WIDTH + 14.0;
+const TAB_WIDTH: f32 = 14.0;
+const PANEL_INSET: f32 = TAB_WIDTH + 6.0;
 const PANEL_WIDTH: f32 = 284.0;
 const DURATION: f32 = 0.18;
 
@@ -64,12 +64,16 @@ pub(super) fn setup(commands: &mut Commands, canvas: Entity, font: &Handle<Font>
         Node {
             display: Display::None,
             position_type: PositionType::Absolute,
-            right: px(8),
+            right: px(0),
             top: px(TOP),
             width: px(TAB_WIDTH),
-            height: px(32),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(6)),
+            height: px(28),
+            // Blender-style edge tab: flush with the right edge, rounded on the open side only.
+            border: UiRect {
+                right: px(0),
+                ..UiRect::all(px(1))
+            },
+            border_radius: BorderRadius::left(px(5)),
             justify_content: JustifyContent::Center,
             ..row(0.0)
         },
@@ -80,7 +84,7 @@ pub(super) fn setup(commands: &mut Commands, canvas: Entity, font: &Handle<Font>
         ZIndex(17),
         AccessibleLabel("Панель трансформации 3D · N".into()),
     ));
-    let arrow = icons::themed(commands, tab, icons::Glyph::ChevronLeft, 15.0);
+    let arrow = icons::themed(commands, tab, icons::Glyph::ChevronLeft, 11.0);
     commands.entity(arrow).insert(Disclosure);
 
     let reveal = node(

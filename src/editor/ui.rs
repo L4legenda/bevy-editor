@@ -943,7 +943,18 @@ fn object_outline_entry(
         target,
         light.map(|light| light.kind),
         !hidden && light.is_none_or(|light| light.enabled),
-        icons::Glyph::Folder,
+        match target {
+            Selection::Node(key)
+                if editor
+                    .edits
+                    .hierarchy
+                    .as_ref()
+                    .is_some_and(|h| h.fog_volume(key).is_some()) =>
+            {
+                icons::Glyph::Fog
+            }
+            _ => icons::Glyph::Folder,
+        },
         draggable,
     );
     commands.entity(item).observe(scene_objects::pointer_menu);
@@ -1067,6 +1078,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
             action,
             Action::BrowserNewFolder
                 | Action::BrowserNewImage
+                | Action::BrowserNewFog
                 | Action::BrowserCreateImage
                 | Action::BrowserNewScene
                 | Action::BrowserImportModel
@@ -1125,6 +1137,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
         | Action::BrowserCancelPopup => false,
         Action::BrowserNewFolder
         | Action::BrowserNewImage
+        | Action::BrowserNewFog
         | Action::BrowserNewScene
         | Action::BrowserImportModel
         | Action::BrowserOpenEntry
@@ -1159,6 +1172,7 @@ fn available(editor: &Editor, browser: &Browser, action: Action) -> bool {
         Action::LocalSpace | Action::Snap => editor.has_scene() && editor.ready,
         Action::EnvironmentLibrary(action) => environment_library::available(editor, action),
         Action::SceneShading(_) => super::scene_shading::available(editor),
+        Action::ToggleImpostorParallax => editor.viewing_model.is_some() || super::scene_shading::available(editor),
         Action::Lighting(_) | Action::SceneAddMenu | Action::LightMenu => {
             editor.has_scene() && editor.ready
         }

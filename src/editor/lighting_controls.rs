@@ -186,6 +186,7 @@ fn limits(editor: &Editor, field: Field) -> Option<Limits> {
                 E::FogEnd => (fog.map_or(0.01, |fog| fog.start + 0.01), 1_000_000.0, true),
             }
         }
+        Field::Fog(field) => field.limits(),
         Field::Light(field) => {
             let Some(Selection::Light(id)) = editor.selection else {
                 return None;
@@ -236,6 +237,9 @@ fn color_value(editor: &Editor, swatch: Swatch) -> [f32; 3] {
             .fog
             .as_ref()
             .map_or([0.5; 3], |fog| fog.color),
+        Swatch::FogVolume => editor
+            .selected_fog()
+            .map_or([0.8; 3], |(_, fog)| fog.color),
     }
 }
 
@@ -244,6 +248,7 @@ fn color_allowed(editor: &Editor, swatch: Swatch) -> bool {
         (Swatch::Light, Some(Selection::Light(id))) => editor.light(id).is_some(),
         (Swatch::Ambient, Some(Selection::Environment)) => true,
         (Swatch::Fog, Some(Selection::Environment)) => editor.environment().fog.is_some(),
+        (Swatch::FogVolume, _) => editor.selected_fog().is_some(),
         _ => false,
     }
 }
@@ -274,6 +279,12 @@ fn set_color(editor: &mut Editor, swatch: Swatch, hsv: Hsva) {
                 fog.color = rgb;
             }
             editor.edits.lighting = Some(settings);
+        }
+        (Swatch::FogVolume, _) => {
+            if let Some((_, mut fog)) = editor.selected_fog() {
+                fog.color = rgb;
+                editor.set_fog(fog);
+            }
         }
         _ => {}
     }
@@ -492,6 +503,7 @@ pub(super) fn color_editor(
         Swatch::Light => "Цвет источника",
         Swatch::Ambient => "Цвет фонового света",
         Swatch::Fog => "Цвет тумана",
+        Swatch::FogVolume => "Цвет объёмного тумана",
     };
     inspector::searchable(commands, group, &format!("{label} color rgb hex"));
     let image = images.add(plane_image(0.0));
@@ -881,7 +893,14 @@ pub(crate) fn refresh(
                 let position = limits(&editor, field).map_or(0.0, |range| range.position(value));
                 let text = if value.abs() >= 1000.0 {
                     format!("{value:.0}")
-                } else if matches!(field, Field::Light(LightField::Temperature)) {
+                } else if matches!(
+                    field,
+                    Field::Light(LightField::Temperature)
+                        | Field::Fog(
+                            crate::editor::fog_volume::FogField::Resolution
+                                | crate::editor::fog_volume::FogField::Steps
+                        )
+                ) {
                     format!("{value:.0}")
                 } else if value != 0.0 && value.abs() < 0.1 {
                     format!("{value:.3}")

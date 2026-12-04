@@ -4,7 +4,7 @@ use crate::editor::model_document::ModelCamera;
 use crate::editor::model_source::ModelSource;
 use bevy::{
     camera::{ClearColorConfig, RenderTarget, primitives::Aabb, visibility::RenderLayers},
-    gltf::Gltf,
+    gltf::{Gltf, GltfExtras},
     light::RectLight,
     render::render_resource::{Extent3d, TextureFormat},
     world_serialization::WorldInstanceReady,
@@ -15,6 +15,10 @@ const GUIDES_LAYER: usize = 24;
 const REQUEST_MODEL_LAYER: usize = 25;
 const FOV: f32 = crate::editor::viewport::EDITOR_FOV;
 
+#[path = "model_image_reference.rs"]
+mod image_reference;
+#[path = "model_impostor.rs"]
+mod impostor;
 #[path = "model_environment.rs"]
 mod environment;
 #[path = "model_navigation.rs"]
@@ -34,6 +38,8 @@ pub(in crate::editor) enum ModelViewAction {
     Close,
     Fit,
     Retry,
+    BakeImpostor,
+    RemoveImageReference,
     Environment(environment::EnvironmentAction),
     SpaceMouse(space_mouse::Setting),
     Shading(shading::ShadingAction),
@@ -48,6 +54,9 @@ pub(in crate::editor) struct Canvas;
 struct ViewCamera;
 #[derive(Component)]
 struct Prepared;
+
+#[derive(Component)]
+struct PreviewImpostor;
 
 #[derive(Component)]
 struct ModelGrid;
@@ -129,7 +138,12 @@ struct ViewerUi {
 pub(in crate::editor) struct ModelViewerPlugin;
 impl Plugin for ModelViewerPlugin {
     fn build(&self, app: &mut App) {
+        impostor::register(app);
+        shading::register_impostor_preview(app);
         app.init_resource::<Viewer>()
+            .init_resource::<impostor::Bake>()
+            .add_systems(Update, impostor::update.after(navigate).before(editing::initialize))
+            .add_systems(Update, image_reference::update.after(editing::initialize))
             .init_resource::<space_mouse::State>()
             .add_plugins(super::image_viewer::paint_input::PointerPlugin)
             .add_plugins(editing::selection::SelectionPlugin)
@@ -377,7 +391,8 @@ fn setup(
     commands
         .entity(handle_overlay)
         .insert(crate::editor::viewport::transform_handles::ModelOverlay);
-    shading::setup(&mut commands, canvas);
+    shading::setup(&mut commands, canvas, &interface.font);
+    image_reference::setup(&mut commands, canvas, &interface.font);
     let status = text(&mut commands, panel, &interface.font, "", 14.0, TEXT);
     commands
         .entity(status)
@@ -516,7 +531,8 @@ fn actions(
                     }
                     ModelViewAction::Edit(_) => {}
                     ModelViewAction::Uv(_) => {}
-                    ModelViewAction::Paint(_) => {}
+                    ModelViewAction::Paint(_) | ModelViewAction::BakeImpostor
+                    | ModelViewAction::RemoveImageReference => {}
                 }
             }
             _ => {}
@@ -671,13 +687,16 @@ fn prepare(
     children: Query<&Children>,
     mut cameras: Query<&mut Camera>,
     surfaces: Query<&MeshMaterial3d<StandardMaterial>, With<Mesh3d>>,
+    extras: Query<&GltfExtras, With<Mesh3d>>,
     mut commands: Commands,
 ) {
+    let mut impostor = false;
     for entity in std::iter::once(ready.entity).chain(children.iter_descendants(ready.entity)) {
         commands
             .entity(entity)
             .insert(RenderLayers::layer(LAYER))
             .remove::<(PointLight, SpotLight, DirectionalLight, RectLight)>();
+        impostor |= extras.get(entity).is_ok_and(|extras| crate::runtime::impostor::metadata(extras).is_some());
         if let Ok(material) = surfaces.get(entity) {
             commands.entity(entity).insert(editing::xray::SourceMaterial(material.0.clone()));
         }
@@ -685,7 +704,11 @@ fn prepare(
             camera.is_active = false;
         }
     }
-    commands.entity(ready.entity).insert(Prepared);
+    let mut root = commands.entity(ready.entity);
+    root.insert(Prepared);
+    if impostor {
+        root.insert(PreviewImpostor);
+    }
 }
 
 fn load(

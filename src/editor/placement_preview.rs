@@ -225,7 +225,15 @@ pub(in crate::editor) fn update(
     let entry = released
         .map(|(entry, _)| entry)
         .or_else(|| source.map(|source| source.entry));
-    if let Some(entry @ (Entry::Scene { .. } | Entry::Image(_))) = entry {
+    let fog = entry.and_then(|entry| match entry {
+        Entry::File(index) => browser
+            .files
+            .get(index)
+            .map(|file| file.path.clone())
+            .filter(|path| crate::editor::fog_volume::is_preset(path)),
+        _ => None,
+    });
+    if let Some(entry) = entry.filter(|e| fog.is_some() || matches!(e, Entry::Scene { .. } | Entry::Image(_))) {
         preview.clear(&mut commands);
         let cursor = released
             .map(|(_, cursor)| cursor)
@@ -260,6 +268,8 @@ pub(in crate::editor) fn update(
         {
             if let Some(error) = numeric.as_ref().and_then(|n| n.error_message()) {
                 editor.status = error.into();
+            } else if let Some(path) = &fog {
+                editor.drop_fog_preset(path, point);
             } else if let Entry::Image(index) = entry {
                 if preview.image.is_some() {
                     editor.status = "Референс ещё загружается…".into();

@@ -588,7 +588,7 @@ pub(super) fn initialize(
     gltf_meshes: Res<Assets<GltfMesh>>,
     gltf_materials: Res<Assets<GltfMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    prepared: Query<(), With<Prepared>>,
+    prepared: Query<(), (With<Prepared>, Without<PreviewImpostor>)>,
 ) {
     let Some(index) = editor.viewing_model.filter(|_| viewer.fitted) else {
         return;
@@ -867,6 +867,7 @@ pub(super) fn render(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     owned: Query<(), With<OwnedModel>>,
+    impostors: Query<(), With<PreviewImpostor>>,
     uv: Res<uv::UvState>,
 ) {
     let Some(index) = editor.viewing_model else {
@@ -877,7 +878,7 @@ pub(super) fn render(
     let Some(doc) = state.documents.get(&index) else {
         return;
     };
-    let Some(mut root) = viewer.root else {
+    let Some(mut root) = viewer.root.filter(|root| !impostors.contains(*root)) else {
         return;
     };
     if state.rendered == Some((root, doc.revision)) {
